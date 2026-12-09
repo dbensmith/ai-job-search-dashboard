@@ -43,16 +43,28 @@ Keep these in the harness's secret store or a local, git-ignored file. Never com
 
 ### 1Password Families
 
-Store the service token in one vault and give the harness a read-only service account scoped to that vault:
+Keep the consumer credentials in their own vault, never in the deploy vault (`OP_VAULT`, default
+`ai-job-search-bootstrap`), so an agent can never read the Cloudflare deploy token. `OP_VAULT_RECORDS` names it
+(default `ai-job-search`; created if missing by whoever first stores the item). It holds one API Credential item,
+`ai-job-search-records`:
+
+| Field | Value | Exported as |
+| --- | --- | --- |
+| `hostname` | the dashboard hostname | `RECORDS_URL` (`https://` added) |
+| `username` | the Access service token client ID | `CF_ACCESS_CLIENT_ID` |
+| `credential` | the Access service token client secret | `CF_ACCESS_CLIENT_SECRET` |
+| `valid from`, `expires` | the service token's dates | not exported |
+
+Give the harness a read-only service account scoped to that vault only:
 
 ```bash
-export OP_VAULT=<vault>
+export OP_VAULT_RECORDS=<vault>   # optional; default ai-job-search
 export OP_SERVICE_ACCOUNT_TOKEN=<read-only service-account-token>
 # Resolve once per session, then export the values the harness uses:
 eval "$(scripts/session-setup.sh)"
 ```
 
-`scripts/session-setup.sh` reads the vault once and exports `RECORDS_URL`, `CF_ACCESS_CLIENT_ID` and
+`scripts/session-setup.sh` reads the item once and exports `RECORDS_URL`, `CF_ACCESS_CLIENT_ID` and
 `CF_ACCESS_CLIENT_SECRET` for the session. Never call `op read` per tool call: the Families plan allows 1,000
 service-account reads per day across the whole account, and a busy agent can exhaust that.
 

@@ -28,7 +28,7 @@ case "$SOURCE" in env|1password) ;; *) echo "source must be env or 1password" >&
 # 1Password mode: the vault, and whatever earlier runs stored, so a re-run asks only for what is missing.
 TOKEN_FROM_ITEM=""
 if [ "$SOURCE" = 1password ]; then
-  VAULT="${usage_vault:-${OP_VAULT:-ai-job-search}}"
+  VAULT="${usage_vault:-${OP_VAULT:-ai-job-search-bootstrap}}"
   op vault get "$VAULT" >/dev/null 2>&1 || op vault create "$VAULT" >/dev/null
   if [ -n "$ADOPT" ] && [ "$ADOPT" != "$TOKEN_ITEM" ]; then
     if op item get "$TOKEN_ITEM" --vault "$VAULT" >/dev/null 2>&1; then

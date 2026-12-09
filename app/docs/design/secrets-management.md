@@ -80,7 +80,7 @@ mise run setup --source 1password
 
 Setup:
 
-1. Creates the vault (default `ai-job-search`) if it's missing.
+1. Creates the deploy vault (default `ai-job-search-bootstrap`) if it's missing. It holds only the deploy secrets; the records API's consumer credentials live in a separate vault ([docs/records.md](../../../docs/records.md)).
 2. Creates three items, so each secret has the item type that fits it:
 
    | Item | Type | Fields | On re-run |
@@ -102,7 +102,7 @@ Re-run with `--keep-service-account` to change settings without a new service ac
 |---|---|---|
 | Workstation | `OP_VAULT` in `app/.env`; desktop app CLI integration on (no token on disk) | `mise run setup` / you |
 | CI | variable `OP_VAULT`, secret `OP_SERVICE_ACCOUNT_TOKEN` (vault read + write) | `mise run setup` |
-| Agent sandbox | `OP_VAULT` and its own read-only `OP_SERVICE_ACCOUNT_TOKEN` | you, once: `op service-account create ai-job-search-sandbox --vault ai-job-search:read_items --raw`. It can plan, and cannot store anything |
+| Agent sandbox | `OP_VAULT` and its own read-only `OP_SERVICE_ACCOUNT_TOKEN` | you, once: `op service-account create ai-job-search-sandbox --vault ai-job-search-bootstrap:read_items --raw`. It can plan, and cannot store anything |
 
 The values themselves live only in the vault. `app/1password.env` is committed and holds references, with no values and no vault name:
 
