@@ -4,7 +4,8 @@
 # Both: the OpenTofu state encryption key (TF_ENCRYPTION) is generated once and kept, also across a switch.
 #   env:       the three settings and TF_ENCRYPTION become GitHub secrets; TF_ENCRYPTION also goes in app/.env (add the
 #              three settings there yourself for local tasks). Removes OP_VAULT (repository variable and app/.env).
-#   1password: creates the vault (if missing) and the item ai-job-search that app/1password.env references, creates the CI service account (read and write on that vault
+#   1password: creates the vault (if missing), the item ai-job-search and the Secure Note ai-job-search-tf-encryption that
+#              app/1password.env references, creates the CI service account (read and write on that vault
 #              only) and stores its token as the secret OP_SERVICE_ACCOUNT_TOKEN, and records OP_VAULT (repository
 #              variable and app/.env). Removes the three Cloudflare GitHub secrets, so both sources never coexist.
 # Needs gh (signed in, admin on the repo), jq, curl, and for 1password a signed-in op (desktop app integration).
@@ -13,7 +14,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 SOURCE="${usage_source:-${SOURCE:-}}"; HOST="${usage_hostname:-${CLOUDFLARE_HOSTNAME:-}}"
 EMAILS="${usage_emails:-${EMAILS:-}}"; REPO="${usage_repo:-${REPO:-$(gh repo view --json nameWithOwner -q .nameWithOwner)}}"
-GUEST_LOCAL="${usage_guest_local-${GUEST_LOCAL-job-search-guest}}"; ITEM=ai-job-search
+GUEST_LOCAL="${usage_guest_local-${GUEST_LOCAL-job-search-guest}}"; ITEM=ai-job-search; TFE_ITEM=ai-job-search-tf-encryption
 NAMES=(CLOUDFLARE_API_TOKEN CLOUDFLARE_HOSTNAME CLOUDFLARE_ACCESS_ALLOWED_EMAILS)
 ask() { local v; read -rp "$1: " v; echo "$v"; }
 setenv() { touch .env; grep -v "^$1=" .env > .env.tmp || true; [ -z "${2-}" ] || echo "$1=$2" >> .env.tmp; mv .env.tmp .env; }  # empty value: remove
@@ -45,7 +46,12 @@ new_tfe() {
     state:{method:"method.aes_gcm.main",enforced:true}, plan:{method:"method.aes_gcm.main",enforced:true}}'
 }
 env_tfe() { [ -f .env ] && sed -n 's/^TF_ENCRYPTION=//p' .env | tail -n 1 | sed "s/^'//; s/'$//"; true; }
-op_tfe() { [ -n "${1:-}" ] && command -v op >/dev/null && op read "op://$1/$ITEM/tf_encryption" 2>/dev/null; true; }
+# 1Password keeps the key in its own Secure Note (notesPlain holds the JSON). The tf_encryption field on the settings item is
+# the old location, still read so an existing key carries over.
+op_tfe() {
+  [ -n "${1:-}" ] && command -v op >/dev/null || return 0
+  op read "op://$1/$TFE_ITEM/notesPlain" 2>/dev/null || op read "op://$1/$ITEM/tf_encryption" 2>/dev/null || true
+}
 
 if [ "$SOURCE" = 1password ]; then
   VAULT="${usage_vault:-${OP_VAULT:-ai-job-search}}"
@@ -53,12 +59,16 @@ if [ "$SOURCE" = 1password ]; then
   TFE=$(op_tfe "$VAULT"); [ -n "$TFE" ] || TFE=$(env_tfe); [ -n "$TFE" ] || TFE=$(new_tfe)
   # The secrets go to op on stdin, never on a command line. Re-running replaces the item (the old one is archived).
   op item get "$ITEM" --vault "$VAULT" >/dev/null 2>&1 && op item delete "$ITEM" --vault "$VAULT" --archive
-  jq -n --arg t "$CLOUDFLARE_API_TOKEN" --arg h "$HOST" --arg e "$EMAILS" --arg x "$TFE" --arg title "$ITEM" '{
+  # The encryption key is never replaced: its Secure Note is created only when missing.
+  if ! op item get "$TFE_ITEM" --vault "$VAULT" >/dev/null 2>&1; then
+    jq -n --arg x "$TFE" --arg title "$TFE_ITEM" '{title: $title, category: "SECURE_NOTE", fields: [
+      {id:"notesPlain", type:"STRING", purpose:"NOTES", label:"notesPlain", value:$x}]}' | op item create --vault "$VAULT" - >/dev/null
+  fi
+  jq -n --arg t "$CLOUDFLARE_API_TOKEN" --arg h "$HOST" --arg e "$EMAILS" --arg title "$ITEM" '{
     title: $title, category: "API_CREDENTIAL", fields: [
       {id:"cloudflare_api_token", label:"cloudflare_api_token", type:"CONCEALED", value:$t},
       {id:"hostname", label:"hostname", type:"CONCEALED", value:$h},
-      {id:"allowed_emails", label:"allowed_emails", type:"CONCEALED", value:$e},
-      {id:"tf_encryption", label:"tf_encryption", type:"CONCEALED", value:$x}]}' | op item create --vault "$VAULT" - >/dev/null
+      {id:"allowed_emails", label:"allowed_emails", type:"CONCEALED", value:$e}]}' | op item create --vault "$VAULT" - >/dev/null
   if [ -z "${usage_keep_service_account:-}" ]; then
     op service-account create "$ITEM-ci-$(date +%Y%m%d)" --vault "$VAULT:read_items,write_items" --raw | gh secret set OP_SERVICE_ACCOUNT_TOKEN -R "$REPO"
   fi

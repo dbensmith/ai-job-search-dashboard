@@ -81,7 +81,7 @@ mise run setup --source 1password
 Setup:
 
 1. Creates the vault (default `ai-job-search`) if it's missing.
-2. Creates the item `ai-job-search` from prompts, with concealed fields, and generates `tf_encryption` once (kept on re-runs).
+2. Creates the item `ai-job-search` (API Credential) from prompts, with concealed fields, and the Secure Note `ai-job-search-tf-encryption` holding the generated state encryption key in its notes. The note is created once and never replaced, so re-runs keep the key; an older `tf_encryption` field on `ai-job-search` is carried over into it.
 3. Creates a CI service account with read and write on that vault, and stores its token as the GitHub secret `OP_SERVICE_ACCOUNT_TOKEN` (skip with `--keep-service-account`).
 4. Sets `OP_VAULT` as a repository variable and in `app/.env`.
 5. Deletes the three Cloudflare GitHub secrets, `TF_ENCRYPTION` and their `app/.env` lines (an existing key is moved into the item first).
@@ -102,7 +102,7 @@ The values themselves live only in the vault. `app/1password.env` is committed a
 CLOUDFLARE_API_TOKEN=op://${OP_VAULT}/ai-job-search/cloudflare_api_token
 CLOUDFLARE_HOSTNAME=op://${OP_VAULT}/ai-job-search/hostname
 CLOUDFLARE_ACCESS_ALLOWED_EMAILS=op://${OP_VAULT}/ai-job-search/allowed_emails
-TF_ENCRYPTION=op://${OP_VAULT}/ai-job-search/tf_encryption
+TF_ENCRYPTION=op://${OP_VAULT}/ai-job-search-tf-encryption/notesPlain
 ```
 
 Values exist only in the child process, and `op` masks them in output. In GitHub Actions the deploy also masks the hostname and each email.
@@ -122,7 +122,8 @@ flowchart LR
     TOOLS["tofu / wrangler / tests"]
   end
   subgraph OP["1Password vault (OP_VAULT)"]
-    ITEM["item ai-job-search<br/>Cloudflare token, hostname, emails,<br/>TF_ENCRYPTION"]
+    ITEM["item ai-job-search<br/>Cloudflare token, hostname, emails"]
+    TFE["Secure Note ai-job-search-tf-encryption<br/>TF_ENCRYPTION (JSON)"]
   end
   subgraph CF["Cloudflare"]
     R2["R2: encrypted OpenTofu state"]
@@ -133,6 +134,7 @@ flowchart LR
   CI --> MISE
   MISE --> LOAD --> TOOLS
   ITEM -- "app/1password.env" --> LOAD
+  TFE -- "app/1password.env" --> LOAD
   TOOLS -- "plan / apply" --> APP
   TOOLS -- "state" --> R2
 ```
@@ -149,6 +151,7 @@ flowchart LR
 | Decision | Why | Rejected alternative |
 |---|---|---|
 | A vault item plus a committed reference file | Setup creates the item from prompts, so there are no app-only steps. Adding a setting is a reviewed one-line change. | **1Password Environments.** Service accounts only read them, and they are edited in the desktop app, so generated secrets would still need a vault, giving two places. Service-account access to an Environment is fixed at creation, and the tooling is still in flux. |
+| The state encryption key in its own Secure Note | It is generated JSON, not a setting: a note holds it as plain text, and keeping it apart means re-running setup (which replaces the settings item) can never touch the one secret whose loss makes the state unreadable. | A concealed field on the settings item. |
 | `OP_VAULT` is the switch | One variable instead of two. The mixed-source rule covers the risk a separate switch was meant to cover. | A separate source-selector variable. |
 | `op` installed by mise from `mise.lock` (checksums) | The same binary on every machine, with no ad-hoc download in CI. Renovate tracks it through a custom datasource on 1Password's update feed. | `1password/load-secrets-action`, which only works in CI. |
 | State and plan encryption via `TF_ENCRYPTION`, in both methods | R2 has no customer-managed keys or object versioning, so the state is encrypted client-side. It is an environment variable, so there is no code change. | Unencrypted state in R2. |
