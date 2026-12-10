@@ -3,6 +3,13 @@
 #   bash scripts/session-setup.sh     installs mise (version from .mise-version, checksummed) if missing, then runs session:setup
 #   mise run check                    the no-credentials checks CI splits across ci.yml and deploy-dashboard.yml, as one local task
 #   mise run session:teardown         local dev only: removes what setup created in the clone
+
+[env]
+# Pin gh's target repo for this clone. In a fork clone, bare `gh` commands
+# otherwise default to the upstream parent (see AGENTS.md, "Opening pull
+# requests"). Override per-command with an explicit -R when you mean it.
+GH_REPO = "dbensmith/ai-job-search-dashboard"
+
 [tasks."session:setup"]
 description = "Prepare a fresh session: Python env (hash-pinned, same as CI) and the dashboard's tools and packages. Idempotent"
 run = "bash scripts/session-venv.sh"
