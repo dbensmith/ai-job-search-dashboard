@@ -5,62 +5,21 @@
 #   mise run session:teardown         local dev only: removes what setup created in the clone
 [tasks."session:setup"]
 description = "Prepare a fresh session: Python env (hash-pinned, same as CI) and the dashboard's tools and packages. Idempotent"
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-stamp=".session/py.stamp"
-want="$(cat .python-version)|$(cat requirements-ci.txt requirements-uv.txt | sha256sum | cut -d' ' -f1)"
-# Windows venvs put executables in Scripts/, POSIX venvs in bin/.
-vbin() { if [ -d "$1/Scripts" ]; then echo "$1/Scripts"; else echo "$1/bin"; fi; }
-if [ ! -x "$(vbin .session/py)/python" ] && [ ! -x "$(vbin .session/py)/python.exe" ] || [ "$(cat "$stamp" 2>/dev/null)" != "$want" ]; then
-  mkdir -p .session
-  [ -d .session/uv ] || python3 -m venv .session/uv
-  ub="$(vbin .session/uv)"
-  "$ub/pip" install --quiet --disable-pip-version-check --require-hashes -r requirements-uv.txt
-  export UV_PYTHON_INSTALL_DIR="$PWD/.session/python"
-  "$ub/uv" python install --quiet "$(cat .python-version)"
-  "$ub/uv" venv --quiet --allow-existing --python "$(cat .python-version)" .session/py
-  "$ub/uv" pip install --quiet --python .session/py --require-hashes -r requirements-ci.txt
-  echo "$want" > "$stamp"
-fi
-cd app && mise install --quiet && mise run install
-'''
+run = "bash scripts/session-venv.sh"
 
 [tasks."session:teardown"]
 description = "Local dev: remove what session:setup and the checks created in this clone (venv, provider caches, site, bundle, pycache). Leaves app/.env*, tokens, OpenTofu state and caches alone"
-run = '''
-rm -rf .session site app/infra/.terraform app/infra/bootstrap/.terraform app/dist /tmp/dashboard-report.md
-find . -name __pycache__ -type d -not -path './app/node_modules/*' -prune -exec rm -rf {} + 2>/dev/null || true
-echo "session:teardown done"
-'''
+run = "bash scripts/session-teardown.sh"
 
 [tasks."test:dashboard"]
 description = "Python unit tests for the dashboard files (PII guard, tracker CSV tools, build_report, html_report). Fails when none of them exist"
 depends = ["session:setup"]
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-mods=$(ls tests/test_pii_guard.py tests/test_tracker*.py tests/test_build_report*.py tests/test_html_report*.py tests/test_records*.py 2>/dev/null | sed 's#/#.#; s#\.py$##' || true)
-[ -n "$mods" ] || { echo "no dashboard unit tests found" >&2; exit 1; }
-vbin() { if [ -d "$1/Scripts" ]; then echo "$1/Scripts"; else echo "$1/bin"; fi; }
-py="$(vbin .session/py)/python"
-if [ -x "$py.exe" ]; then py="$py.exe"; fi
-"$py" -m unittest -q $mods
-'''
+run = "bash scripts/test-dashboard.sh"
 
 [tasks.check]
 description = "PII guard, Python unit tests, dashboard (tofu fmt/validate, node tests): the checks CI splits across ci.yml (PII guard, Python tests) and deploy-dashboard.yml (app), run as one local task"
 depends = ["session:setup"]
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-vbin() { if [ -d "$1/Scripts" ]; then echo "$1/Scripts"; else echo "$1/bin"; fi; }
-py="$(vbin .session/py)/python"
-if [ -x "$py.exe" ]; then py="$py.exe"; fi
-"$py" tools/pii_guard.py --all
-mise run test:dashboard
-cd app && mise run check
-'''
+run = "bash scripts/check.sh"
 
 [tasks."docs:watch"]
 description = "Watch the application and upskill documents, rebuild changed LaTeX, and publish to the records API when RECORDS_URL is set"
