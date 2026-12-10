@@ -75,8 +75,7 @@ run = "python3 tools/pii_guard.py --install-hooks"
 [tasks.setup]
 description = "Bootstrap: store the settings as GitHub secrets (env) or in a 1Password vault (1password, sets OP_VAULT_BOOTSTRAP); switching removes the other source. Asks for anything not given"
 dir = "{{config_root}}"
-usage = '''
-flag "--source <source>" help="env (plain variables; GitHub secrets in CI) or 1password (a 1Password vault)"
+usage = '''flag "--source <source>" help="env (plain variables; GitHub secrets in CI) or 1password (a 1Password vault)"
 flag "--vault <vault>" help="1Password vault for the deploy secrets (1password only; default ai-job-search-bootstrap, created if missing)"
 flag "--keep-service-account" help="1password only: do not create a new CI service account (re-runs)"
 flag "--token-item <item>" help="1password only: adopt an existing API Credential item (name or ID) holding the token; it is renamed ai-job-search-cloudflare-api-token"
@@ -131,17 +130,9 @@ run = "node deploy/with-settings.mjs node deploy/deploy.mjs --env stg"
 [tasks.apply]
 description = "Plan, then apply that plan to Cloudflare (infrastructure, the Worker bundle and app/web assets). Refuses without --confirm-apply"
 depends = ["install"]
-usage = '''
-flag "--confirm-apply" help="Required. Without it nothing is changed."
+usage = '''flag "--confirm-apply" help="Required. Without it nothing is changed."
 '''
-run = '''
-if [ "${usage_confirm_apply:-}" != "true" ]; then
-  echo "Refusing to change Cloudflare without --confirm-apply. Read-only first: mise run plan" >&2
-  exit 2
-fi
-node deploy/with-settings.mjs node deploy/deploy.mjs
-node deploy/with-settings.mjs node deploy/deploy.mjs --apply
-'''
+run = "bash scripts/apply.sh"
 
 [tasks.records-credentials]
 description = "After apply: store the records API consumer credentials (Access service token, hostname, dates) as the API Credential item ai-job-search-records in the 1Password vault OP_VAULT_APP (default ai-job-search, created if missing)"
@@ -156,14 +147,6 @@ run = "node deploy/with-settings.mjs node deploy/deploy.mjs --records-credential
 [tasks.apply-stg]
 description = "Plan, then apply that plan to the stg environment. Refuses without --confirm-apply"
 depends = ["install"]
-usage = '''
-flag "--confirm-apply" help="Required. Without it nothing is changed."
+usage = '''flag "--confirm-apply" help="Required. Without it nothing is changed."
 '''
-run = '''
-if [ "${usage_confirm_apply:-}" != "true" ]; then
-  echo "Refusing to change Cloudflare without --confirm-apply. Read-only first: mise run plan-stg" >&2
-  exit 2
-fi
-node deploy/with-settings.mjs node deploy/deploy.mjs --env stg
-node deploy/with-settings.mjs node deploy/deploy.mjs --env stg --apply
-'''
+run = "bash scripts/apply-stg.sh"
