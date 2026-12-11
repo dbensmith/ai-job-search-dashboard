@@ -16,7 +16,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 SOURCE="${usage_source:-${SOURCE:-}}"; HOST="${usage_hostname:-${CLOUDFLARE_HOSTNAME:-}}"
-EMAILS="${usage_emails:-${EMAILS:-}}"; REPO="${usage_repo:-${REPO:-$(gh repo view --json nameWithOwner -q .nameWithOwner)}}"
+EMAILS="${usage_emails:-${EMAILS:-${CLOUDFLARE_ACCESS_ALLOWED_EMAILS:-}}}"; REPO="${usage_repo:-${REPO:-$(gh repo view --json nameWithOwner -q .nameWithOwner)}}"
 GUEST_LOCAL="${usage_guest_local-${GUEST_LOCAL-job-search-guest}}"; ADOPT="${usage_token_item:-}"
 ITEM=ai-job-search  # pre-split single item: only read, for a tf_encryption field that must carry over
 TOKEN_ITEM=ai-job-search-cloudflare-api-token; SETTINGS_ITEM=ai-job-search-deploy-settings; TFE_ITEM=ai-job-search-tf-encryption

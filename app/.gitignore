@@ -1,6 +1,7 @@
 # Dashboard app: tooling output and local settings (never committed). Lives here so the root .gitignore stays upstream's.
 .env
 .env.local
+!.env.tpl
 .wrangler/
 node_modules/
 dist/
