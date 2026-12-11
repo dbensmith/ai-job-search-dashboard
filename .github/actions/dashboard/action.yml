@@ -90,6 +90,10 @@ runs:
       working-directory: ${{ steps.where.outputs.root }}
       run: echo "version=$(cat .mise-version)" >> "$GITHUB_OUTPUT"
     - uses: jdx/mise-action@90f833d396d0cc3674b631d2d225e306476c303a # v5.2.10
+      env:
+        # A developer's local override must not decide what the dashboard installs,
+        # and its tools are not in app/mise.lock, which mise-action requires with --locked.
+        MISE_IGNORED_CONFIG_PATHS: ${{ steps.where.outputs.root }}/mise.local.toml
       with:
         version: ${{ steps.mise-version.outputs.version }}
         working_directory: ${{ steps.where.outputs.root }}/app
