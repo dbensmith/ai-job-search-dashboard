@@ -257,7 +257,6 @@ ALLOWED_IGNORE_NEGATIONS = {
     "!cv/main_example.tex",
     "!cover_letters/cover_example.tex",
     "!documents/**/.gitkeep",
-    "app/.gitignore:!.env.tpl",
 }
 
 # Fork-local extension of the negation allowlist. A fork that adds its own tracked
