@@ -10,7 +10,7 @@
 
   Source values come from `op run --env-file app/.env`, the same mechanism the
   deploy tasks use: `app/.env` holds `op://` references (populated from the
-  committed `app/.env.tpl` template), and `op` resolves them into environment
+  committed `app/.env.example` template), and `op` resolves them into environment
   variables for the setup process only. No `op read` calls, nothing printed,
   nothing written to disk in resolved form.
 
@@ -19,7 +19,7 @@
   else ai-job-search-bootstrap. Created by setup if missing.
 
 .PARAMETER SourceVault
-  Vault holding an existing item to reference from app/.env (see app/.env.tpl).
+  Vault holding an existing item to reference from app/.env (see app/.env.example).
 
 .PARAMETER SourceItem
   Item name or ID in -SourceVault whose credential/hostname/allowed_emails
@@ -45,7 +45,7 @@
   powershell -ExecutionPolicy Bypass -File app\scripts\setup.ps1 -Vault ops-ai-job-search-bootstrap -SourceVault ops-ai-job-search -SourceItem <item-id>
 
 .EXAMPLE
-  Copy-Item app\.env.tpl app\.env   # fill in the op:// references by hand
+  Copy-Item app\.env.example app\.env   # fill in the op:// references by hand
   powershell -ExecutionPolicy Bypass -File app\scripts\setup.ps1 -Vault ops-ai-job-search-bootstrap
 #>
 [CmdletBinding()]
@@ -65,7 +65,7 @@ $ErrorActionPreference = 'Stop'
 $appRoot = Split-Path $PSScriptRoot -Parent
 $repoRoot = Split-Path $appRoot -Parent
 $envFile = Join-Path $appRoot '.env'
-$templateFile = Join-Path $appRoot '.env.tpl'
+$templateFile = Join-Path $appRoot '.env.example'
 
 if (-not $Vault) {
     $Vault = $env:OP_VAULT_BOOTSTRAP
@@ -108,9 +108,9 @@ if ($SourceItem) {
     if (-not $SourceVault) { throw '-SourceVault is required with -SourceItem' }
     if (-not (Test-Path $envFile)) {
         if (-not (Test-Path $templateFile)) {
-            throw "app/.env.tpl not found; copy app/.env.tpl to app/.env and fill in the op:// references"
+            throw "app/.env.example not found; copy app/.env.example to app/.env and fill in the op:// references"
         }
-        Invoke-Step 'Populate app/.env from app/.env.tpl' {
+        Invoke-Step 'Populate app/.env from app/.env.example' {
             $text = Get-Content $templateFile -Raw
             $text = $text.Replace('<bootstrap-vault>', $Vault)
             $text = $text.Replace('<source-vault>', $SourceVault)
