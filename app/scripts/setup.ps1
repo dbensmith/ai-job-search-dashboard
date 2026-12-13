@@ -15,16 +15,16 @@
   nothing written to disk in resolved form.
 
 .PARAMETER BootstrapVault
-  1Password vault setup writes the canonical deploy items to (alias: -Vault).
+  1Password vault setup writes the canonical deploy items to.
   Defaults to $env:OP_VAULT_BOOTSTRAP, else ai-job-search-bootstrap.
   Created by setup if missing.
 
 .PARAMETER ExistingVault
-  Vault holding an existing item to reference from app/.env (alias: -SourceVault).
+  Vault holding an existing item to reference from app/.env.
 
 .PARAMETER ExistingItem
   Item name or ID in -ExistingVault whose credential/hostname/allowed_emails
-  fields the template references (alias: -SourceItem). Used only to populate
+  fields the template references. Used only to populate
   app/.env from the template when app/.env does not exist yet.
 
 .PARAMETER Hostname
@@ -51,9 +51,9 @@
 #>
 [CmdletBinding()]
 param(
-    [Alias('Vault')] [string] $BootstrapVault,
-    [Alias('SourceVault')] [string] $ExistingVault,
-    [Alias('SourceItem')] [string] $ExistingItem,
+    [string] $BootstrapVault,
+    [string] $ExistingVault,
+    [string] $ExistingItem,
     [string] $Hostname,
     [string] $Emails,
     [string] $Repo,
