@@ -38,7 +38,7 @@
   Print the steps without running them.
 
 .EXAMPLE
-  powershell -ExecutionPolicy Bypass -File app\scripts\setup.ps1 -TargetVault ops-ai-job-search-bootstrap -Hostname <name>.bsmith.ca -Emails ben@bsmith.ca
+  powershell -ExecutionPolicy Bypass -File app\scripts\setup.ps1 -TargetVault <bootstrap-vault> -Hostname dashboard.example.com -Emails you@example.com
 
 .EXAMPLE
   Copy-Item app\.env.example app\.env   # fill in the op:// references by hand
