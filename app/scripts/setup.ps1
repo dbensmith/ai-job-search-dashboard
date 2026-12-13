@@ -14,16 +14,16 @@
   variables for the setup process only. No `op read` calls, nothing printed,
   nothing written to disk in resolved form.
 
-.PARAMETER BootstrapVault
+.PARAMETER TargetVault
   1Password vault setup writes the canonical deploy items to.
   Defaults to $env:OP_VAULT_BOOTSTRAP, else ai-job-search-bootstrap.
   Created by setup if missing.
 
-.PARAMETER ExistingVault
+.PARAMETER SourceVault
   Vault holding an existing item to reference from app/.env.
 
-.PARAMETER ExistingItem
-  Item name or ID in -ExistingVault whose credential/hostname/allowed_emails
+.PARAMETER SourceItem
+  Item name or ID in -SourceVault whose credential/hostname/allowed_emails
   fields the template references. Used only to populate
   app/.env from the template when app/.env does not exist yet.
 
@@ -43,17 +43,17 @@
   Print the steps without running them.
 
 .EXAMPLE
-  powershell -ExecutionPolicy Bypass -File app\scripts\setup.ps1 -BootstrapVault ops-ai-job-search-bootstrap -ExistingVault ops-ai-job-search -ExistingItem <item-id>
+  powershell -ExecutionPolicy Bypass -File app\scripts\setup.ps1 -TargetVault ops-ai-job-search-bootstrap -SourceVault ops-ai-job-search -SourceItem <item-id>
 
 .EXAMPLE
   Copy-Item app\.env.example app\.env   # fill in the op:// references by hand
-  powershell -ExecutionPolicy Bypass -File app\scripts\setup.ps1 -BootstrapVault ops-ai-job-search-bootstrap
+  powershell -ExecutionPolicy Bypass -File app\scripts\setup.ps1 -TargetVault ops-ai-job-search-bootstrap
 #>
 [CmdletBinding()]
 param(
-    [string] $BootstrapVault,
-    [string] $ExistingVault,
-    [string] $ExistingItem,
+    [string] $TargetVault,
+    [string] $SourceVault,
+    [string] $SourceItem,
     [string] $Hostname,
     [string] $Emails,
     [string] $Repo,
@@ -68,13 +68,13 @@ $repoRoot = Split-Path $appRoot -Parent
 $envFile = Join-Path $appRoot '.env'
 $templateFile = Join-Path $appRoot '.env.example'
 
-if (-not $BootstrapVault) {
-    $BootstrapVault = $env:OP_VAULT_BOOTSTRAP
+if (-not $TargetVault) {
+    $TargetVault = $env:OP_VAULT_BOOTSTRAP
 }
-if (-not $BootstrapVault) {
-    $BootstrapVault = 'ai-job-search-bootstrap'
+if (-not $TargetVault) {
+    $TargetVault = 'ai-job-search-bootstrap'
 }
-$env:OP_VAULT_BOOTSTRAP = $BootstrapVault
+$env:OP_VAULT_BOOTSTRAP = $TargetVault
 
 $shims = Join-Path $env:LOCALAPPDATA 'mise\shims'
 if (Test-Path $shims) {
@@ -105,17 +105,17 @@ Invoke-Step 'Install app tools (mise install)' {
 }
 
 $useOpRun = $false
-if ($ExistingItem) {
-    if (-not $ExistingVault) { throw '-ExistingVault is required with -ExistingItem' }
+if ($SourceItem) {
+    if (-not $SourceVault) { throw '-SourceVault is required with -SourceItem' }
     if (-not (Test-Path $envFile)) {
         if (-not (Test-Path $templateFile)) {
             throw "app/.env.example not found; copy app/.env.example to app/.env and fill in the op:// references"
         }
         Invoke-Step 'Populate app/.env from app/.env.example' {
             $text = Get-Content $templateFile -Raw
-            $text = $text.Replace('<bootstrap-vault>', $BootstrapVault)
-            $text = $text.Replace('<source-vault>', $ExistingVault)
-            $text = $text.Replace('<source-item>', $ExistingItem)
+            $text = $text.Replace('<bootstrap-vault>', $TargetVault)
+            $text = $text.Replace('<source-vault>', $SourceVault)
+            $text = $text.Replace('<source-item>', $SourceItem)
             Set-Content -Path $envFile -Value $text -Encoding utf8 -NoNewline
             Write-Host "wrote $envFile (op:// references only)"
         }
@@ -129,7 +129,7 @@ elseif (Test-Path $envFile) {
     $useOpRun = $true
 }
 
-$setupArgs = @('run', 'setup', '--source', '1password', '--vault', $BootstrapVault)
+$setupArgs = @('run', 'setup', '--source', '1password', '--vault', $TargetVault)
 if ($Hostname) { $setupArgs += @('--hostname', $Hostname) }
 if ($Emails) { $setupArgs += @('--emails', $Emails) }
 if ($Repo) { $setupArgs += @('--repo', $Repo) }
@@ -165,4 +165,4 @@ if (-not $SkipPreflight) {
     }
 }
 
-Write-Host "Done. Bootstrap vault: $BootstrapVault"
+Write-Host "Done. Target vault: $TargetVault"
