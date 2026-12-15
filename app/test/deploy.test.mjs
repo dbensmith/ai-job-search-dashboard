@@ -2,8 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { checkEnv, compatibilityDate, run, DeployError, STATE_BUCKET, envProblems, secretsMode, preflightNames, preflightToken, preflight, planDestroys, redact, parseArgs, planPath, storeRecordsCredentials, RECORDS_ITEM } from "../deploy/deploy.mjs";
-import { buildAuthHeaders, runSpikeS1, SpikeError } from "../scripts/spike_verify.mjs";
+import { checkEnv, compatibilityDate, run, DeployError, STATE_BUCKET, envProblems, secretsMode, preflightNames, preflightToken, preflight, planDestroys, redact, parseArgs, planPath, planAndApply, stgHostname, hostFor, recordsItemFor, getVaultSnapshot, storeRecordsCredentials, RECORDS_ITEM } from "../deploy/deploy.mjs";
+import { buildAuthHeaders, runSpikeS1, runSpikeS2, parseArgs as parseSpikeArgs, SpikeError } from "../scripts/spike_verify.mjs";
+import { runApply, parseApplyArgs } from "../scripts/apply.mjs";
 
 // Shared fixture values: change them here, not in each test.
 const HOST = "dashboard.example.com", ZONE = "example.com", TEAM = "example", EMAIL = "me@example.com";
@@ -59,7 +60,7 @@ test("plan mode: existing bucket and team, only init/validate/plan", async () =>
   const h = harness(); const logs = [];
   const r = await run(base(h, { log: (m) => logs.push(m) }));
   assert.equal(r.applied, false);
-  assert.ok(!h.cmds.some((c) => /bucket create|apply|wrangler deploy(?! --dry-run)/.test(c.line)));
+  assert.ok(!h.cmds.some((c) => /bucket create| apply |wrangler deploy(?! --dry-run)/.test(c.line)));
   assert.ok(h.cmds.some((c) => c.line.includes("wrangler deploy --dry-run --outdir dist")), "validates the static bundle before planning");
   assert.equal(t0(h).TF_VAR_zone_id, "zone-id");
   assert.equal(t0(h).TF_VAR_compatibility_date, compatibilityDate(template));
@@ -86,8 +87,17 @@ test("--env stg: separate state key, plan file, and TF_VAR_env", async () => {
   assert.ok(t.some((c) => posix(c.line).includes("dashboard-stg.tfplan")), t.map((c) => c.line).join("\n"));
   assert.ok(!t.some((c) => posix(c.line).includes("dashboard.tfplan") && !posix(c.line).includes("dashboard-stg.tfplan")));
   assert.equal(t.at(-1).env.TF_VAR_env, "stg");
+  assert.equal(t.at(-1).env.TF_VAR_hostname, "dashboard-stg.example.com", "stg deploys on the derived hostname");
   assert.match(planPath("stg"), /dashboard-stg\.tfplan$/);
   assert.match(planPath("prd"), /dashboard\.tfplan$/);
+});
+
+test("preflight with --env stg probes the stg hostname's zone", async () => {
+  const { r, report } = reports();
+  await preflightToken(env, { fetchFn: fetcher(), report, envName: "stg" });
+  assert.match(r[0], /Zone found/);
+  const bad = reports();
+  assert.throws(() => preflightNames({ ...env, CLOUDFLARE_HOSTNAME_STG: "bad host" }, bad.report, "stg"), /CLOUDFLARE_HOSTNAME_STG/);
 });
 
 test("CLOUDFLARE_D1_EXPORT_TOKEN is forwarded to OpenTofu when set and omitted when unset", async () => {
@@ -102,12 +112,43 @@ test("CLOUDFLARE_D1_EXPORT_TOKEN is forwarded to OpenTofu when set and omitted w
 });
 
 test("parseArgs: defaults to prd, accepts stg (both forms), rejects anything else", () => {
-  assert.deepEqual(parseArgs([]), { apply: false, dryRun: false, recordsCredentials: false, envName: "prd" });
+  assert.deepEqual(parseArgs([]), { apply: false, dryRun: false, recordsCredentials: false, planAndApply: false, envName: "prd" });
   assert.equal(parseArgs(["--env", "stg"]).envName, "stg");
   assert.equal(parseArgs(["--env=stg"]).envName, "stg");
   assert.equal(parseArgs(["--apply", "--dry-run", "--env", "prd"]).apply, true);
+  assert.equal(parseArgs(["--plan-and-apply"]).planAndApply, true);
   assert.throws(() => parseArgs(["--env", "foo"]), DeployError);
   assert.throws(() => parseArgs(["--env"]), DeployError);
+});
+
+test("stg hostname: derived one label deep, overridable, validated and redacted", () => {
+  assert.equal(stgHostname("dashboard.example.com"), "dashboard-stg.example.com");
+  assert.equal(stgHostname("example.com"), "example-stg.com");
+  assert.equal(hostFor(env, "prd"), HOST);
+  assert.equal(hostFor(env, "stg"), "dashboard-stg.example.com");
+  assert.equal(hostFor({ ...env, CLOUDFLARE_HOSTNAME_STG: "stage.example.com" }, "stg"), "stage.example.com");
+  assert.equal(checkEnv(env, "stg").host, "dashboard-stg.example.com");
+  assert.equal(checkEnv({ ...env, CLOUDFLARE_HOSTNAME_STG: "stage.example.com" }, "stg").host, "stage.example.com");
+  assert.equal(checkEnv({ ...env, CLOUDFLARE_HOSTNAME_STG: "stage.example.com" }, "prd").host, HOST);
+  assert.deepEqual(envProblems({ ...env, CLOUDFLARE_HOSTNAME_STG: "https://bad.example.com" }).map((p) => p.name), ["CLOUDFLARE_HOSTNAME_STG"]);
+  assert.deepEqual(envProblems({ ...env, CLOUDFLARE_HOSTNAME_STG: "stage.example.com" }), []);
+  assert.throws(() => checkEnv({ ...env, CLOUDFLARE_HOSTNAME_STG: "bad host" }, "stg"), /CLOUDFLARE_HOSTNAME_STG/);
+  assert.equal(recordsItemFor("prd"), "ai-job-search-records");
+  assert.equal(recordsItemFor("stg"), "ai-job-search-records-stg");
+  assert.equal(recordsItemFor(), RECORDS_ITEM);
+  const c = checkEnv({ ...env, CLOUDFLARE_HOSTNAME_STG: "stage.example.com" }, "stg");
+  assert.equal(redact(`stage.example.com ${HOST} ${EMAIL}`, c), "*** *** ***", "both hostnames redact");
+});
+
+test("--plan-and-apply: plans first, then applies the saved plan in one call", async () => {
+  const h = harness();
+  const r = await planAndApply(base(h));
+  assert.equal(r.applied, true);
+  const lines = h.cmds.map((c) => c.line);
+  const planIdx = lines.findIndex((l) => l.includes(" plan ") && l.includes("dashboard.tfplan"));
+  const applyIdx = lines.findIndex((l) => / apply -input=false .*dashboard\.tfplan$/.test(l));
+  assert.ok(planIdx !== -1 && applyIdx > planIdx, lines.join("\n"));
+  assert.equal(lines.filter((l) => l.includes("wrangler deploy --dry-run")).length, 1, "wrangler validation runs only in the plan phase");
 });
 
 test("missing state bucket: the bootstrap stack creates it with local state, then moves that state into it", async () => {
@@ -121,6 +162,8 @@ test("missing state bucket: the bootstrap stack creates it with local state, the
   assert.equal(boot[1].env.AWS_ACCESS_KEY_ID, "token-id-1");
   const override = Object.entries(h.files).find(([p]) => posix(p).endsWith("bootstrap/backend_override.tf"));
   assert.match(override[1], /backend "local"/);
+  assert.match(override[1], /path = "[^"]*\/bootstrap\/bootstrap\.tfstate"/);
+  assert.ok(!override[1].includes("\\"), "Windows backslashes are normalized so OpenTofu sees no invalid escape sequence");
   assert.deepEqual(h.removed.map((p) => posix(p).split("/").slice(-2).join("/")), ["bootstrap/backend_override.tf", "bootstrap/bootstrap.tfstate"]);
   assert.ok(!h.cmds.some((c) => /wrangler r2/.test(c.line)), "wrangler no longer touches the bucket");
   const main = tofuCmds(h).find((c) => !posix(c.line).includes("/bootstrap") && c.line.includes(" init "));
@@ -167,7 +210,7 @@ test("team already created by OpenTofu stays managed on later runs", async () =>
 test("apply refuses without a fresh saved plan", async () => {
   const h = harness();
   await assert.rejects(run(base(h, { apply: true, planFresh: () => false })), /saved plan/);
-  assert.ok(!h.cmds.some((c) => /apply|deploy/.test(c.line)));
+  assert.ok(!h.cmds.some((c) => / apply |wrangler deploy(?! --dry-run)/.test(c.line)));
 });
 
 test("apply: applies exactly the saved plan, with the settings as variables, and never runs wrangler deploy", async () => {
@@ -310,7 +353,7 @@ test("preflight: a token failure still reports after the names step passed", asy
 test("dry run creates nothing: no state bucket, local state, no lock, and the report hides the hostname and emails", async () => {
   const h = harness(); const { r, report } = reports();
   await run(base(h, { dryRun: true, report, fetchFn: fetcher({ bucket: false }) }));
-  assert.ok(!h.cmds.some((c) => /bucket create|apply|wrangler deploy(?! --dry-run)/.test(c.line)));
+  assert.ok(!h.cmds.some((c) => /bucket create| apply |wrangler deploy(?! --dry-run)/.test(c.line)));
   const t = tofuCmds(h);
   assert.ok(t[0].line.includes("-backend=false"));
   assert.ok(!t.some((c) => c.line.includes(" state ")));
@@ -387,7 +430,9 @@ function raceFetcher({ head = 10, bothWin = false, failStatus = null } = {}) {
     if (failStatus) return fakeJson(failStatus, { error: "boom" });
     const body = JSON.parse(init.body);
     assert.ok(Array.isArray(body.rows) && body.rows.length === 1);
-    assert.ok(Array.isArray(body.roles));
+    assert.ok(Array.isArray(body.roles) && body.roles.length === 1, "S1 carries a roles projection in the same transaction");
+    assert.equal(body.roles[0].id, body.rows[0].id);
+    for (const f of ["status", "company", "role"]) assert.equal(typeof body.roles[0][f], "string");
     if (bothWin) { current += 1; return fakeJson(200, { head_seq: current }); }
     if (body.expect_head_seq === current) { current += 1; return fakeJson(200, { head_seq: current }); }
     return fakeJson(409, { error: "conflict", head_seq: current });
@@ -414,31 +459,110 @@ test("S1 fails cleanly when /api/events is not deployed yet", async () => {
   await assert.rejects(runSpikeS1({ baseUrl: "https://dashboard.example.com", fetchFn: async () => fakeJson(404, {}) }), /PR 6 \/ Phase 4/);
 });
 
-test("records-credentials: stores the service token as an API Credential in the app vault, never logging the secret", async () => {
-  const calls = [], logs = [];
+test("S2 sends a valid 50-row POST /api/events batch against the current head_seq (configurable via --rows)", async () => {
+  assert.equal(parseSpikeArgs(["--url", "https://dashboard.example.com", "--mode", "s2", "--rows", "25"]).rows, 25);
+  assert.throws(() => parseSpikeArgs(["--url", "https://dashboard.example.com", "--mode", "s2", "--rows", "0"]), SpikeError);
+
+  const makeS2Fetcher = (seen) => {
+    let head = 7;
+    return async (url, init = {}) => {
+      const u = String(url);
+      if ((init.method || "GET") === "GET" && u.includes("/api/events")) return fakeJson(200, { head_seq: head });
+      if ((init.method || "GET") === "POST") {
+        const body = JSON.parse(init.body);
+        seen.push(body);
+        assert.equal(body.expect_head_seq, head, "each write is against the current head");
+        assert.ok(body.rows.length >= 1, "rows is never empty (that was an HTTP 400)");
+        head += body.rows.length;
+        return fakeJson(200, { ok: true, head_seq: head, inserted: body.rows.length });
+      }
+      return fakeJson(200, {});
+    };
+  };
+  const seenDefault = [];
+  const timed = [0, 5, 9, 20, 21, 22, 30, 33, 40];
+  let tick = 0;
+  const out = await runSpikeS2({ baseUrl: "https://dashboard.example.com", samples: 3, fetchFn: makeS2Fetcher(seenDefault), now: () => timed[Math.min(tick++, timed.length - 1)] });
+  assert.equal(seenDefault.length, 3);
+  for (const body of seenDefault) assert.equal(body.rows.length, 50);
+  assert.equal(new Set(seenDefault.flatMap((b) => b.rows.map((r) => r.id))).size, 150, "synthetic ids are conflict-free across samples");
+  const post = out.results.find((r) => r.name === "POST /api/events");
+  assert.equal(post.status, 200);
+  assert.equal(post.rows, 50);
+  assert.ok(post.p50 !== null);
+
+  const seenSmall = [];
+  await runSpikeS2({ baseUrl: "https://dashboard.example.com", samples: 1, rows: 5, fetchFn: makeS2Fetcher(seenSmall) });
+  assert.equal(seenSmall[0].rows.length, 5);
+});
+
+function recordsHarness({ listMode = "notfound", snapshot = [] } = {}) {
+  const calls = [], logs = [], files = {}, removed = [], created = [];
   const exec = (cmd, args, opts = {}) => {
-    calls.push({ line: [cmd, ...args].join(" "), input: opts.input, env: opts.env });
+    calls.push({ line: [cmd, ...args].join(" "), input: opts.input, env: opts.env, args: [...args] });
     if (cmd === "tofu" && args.includes("output")) return JSON.stringify({ service_token_client_id: { value: "cid.access" }, service_token_client_secret: { value: "TOP-SECRET" } });
-    if (cmd === "op" && (args[0] === "vault" && args[1] === "get")) throw new DeployError("op vault get failed");
-    if (cmd === "op" && args[0] === "item" && args[1] === "get") throw new DeployError("op item get failed");
+    if (cmd === "op" && args[0] === "item" && args[1] === "list") {
+      if (listMode === "duplicate") { const e = new DeployError("op item list ... failed"); e.stderr = "More than one vault matches app-vault"; throw e; }
+      if (listMode === "notfound") { const e = new DeployError("op item list ... failed"); e.stderr = "app-vault isn't a vault: vault not found"; throw e; }
+      return JSON.stringify(snapshot);
+    }
+    if (cmd === "op" && args[0] === "item" && args[1] === "create") {
+      const tp = args[args.indexOf("--template") + 1];
+      created.push({ template: tp, item: JSON.parse(files[tp]) });
+    }
     return "";
   };
-  const base = fetcher();
+  const baseFetch = fetcher();
   const fetchFn = async (url) => String(url).includes("/access/service_tokens")
     ? new Response(JSON.stringify({ success: true, result: [{ client_id: "cid.access", created_at: "2026-12-09T10:00:00Z", expires_at: "2027-12-09T10:00:00Z" }] }), { status: 200 })
-    : base(url);
-  const r = await storeRecordsCredentials({ env: { ...env, OP_VAULT_APP: "app-vault" }, exec, fetchFn, log: (m) => logs.push(m) });
+    : baseFetch(url);
+  return {
+    calls, logs, files, removed, created, exec, fetchFn,
+    writeFile: (p, t) => { files[p] = String(t); },
+    removeFile: (p) => { removed.push(p); },
+    log: (m) => logs.push(m),
+  };
+}
+
+test("records-credentials: stores the service token as an API Credential in the app vault, never logging the secret", async () => {
+  const h = recordsHarness({ listMode: "notfound" });
+  const r = await storeRecordsCredentials({ env: { ...env, OP_VAULT_APP: "app-vault" }, exec: h.exec, fetchFn: h.fetchFn, log: h.log, writeFile: h.writeFile, removeFile: h.removeFile });
   assert.deepEqual(r, { vault: "app-vault", item: RECORDS_ITEM, expires: "2027-12-09" });
-  assert.ok(calls.some((c) => c.line === "op vault create app-vault"), "creates a missing vault");
-  assert.ok(!calls.some((c) => c.line.includes("item delete")), "nothing to archive the first time");
-  const create = calls.find((c) => c.line.startsWith("op item create --vault app-vault"));
-  const item = JSON.parse(create.input);
+  assert.ok(h.calls.some((c) => c.line === "op vault create app-vault"), "creates a genuinely missing vault");
+  assert.ok(!h.calls.some((c) => c.line.includes("vault get")), "existence comes from the item-list snapshot, not vault get");
+  assert.ok(!h.calls.some((c) => c.line.includes("item delete")), "nothing to archive the first time");
+  assert.equal(h.created.length, 1);
+  assert.ok(h.calls.some((c) => c.line.startsWith("op item create --vault app-vault --template ")), "created from a --template file");
+  assert.ok(!h.calls.some((c) => c.line.includes("item create") && c.args.at(-1) === "-"), "never stdin '-' (breaks on Windows)");
+  assert.deepEqual(h.removed, [h.created[0].template], "the template file is deleted");
+  const item = h.created[0].item;
+  assert.equal(item.title, RECORDS_ITEM);
   assert.equal(item.category, "API_CREDENTIAL");
   assert.deepEqual(Object.fromEntries(item.fields.map((f) => [f.id, f.value])),
     { username: "cid.access", credential: "TOP-SECRET", hostname: HOST, validFrom: "2026-12-09", expires: "2027-12-09" });
-  assert.ok(calls.every((c) => !c.line.includes("TOP-SECRET")), "the secret never goes on a command line");
-  assert.ok(logs.every((m) => !m.includes("TOP-SECRET")), "the secret is never logged");
-  assert.ok(calls.find((c) => c.line.startsWith("tofu") && c.line.includes("init")).line.includes(`-backend-config=bucket=${STATE_BUCKET}`));
+  assert.ok(h.calls.every((c) => !c.line.includes("TOP-SECRET")), "the secret never goes on a command line");
+  assert.ok(h.logs.every((m) => !m.includes("TOP-SECRET")), "the secret is never logged");
+  assert.ok(h.calls.find((c) => c.line.startsWith("tofu") && c.line.includes("init")).line.includes(`-backend-config=bucket=${STATE_BUCKET}`));
+});
+
+test("records-credentials stg: uses the -stg item and hostname; a duplicate vault fails fast", async () => {
+  const h = recordsHarness({ listMode: "ok", snapshot: [{ title: "ai-job-search-records-stg", id: "1" }] });
+  const r = await storeRecordsCredentials({ env: { ...env, OP_VAULT_APP: "app-vault" }, exec: h.exec, fetchFn: h.fetchFn, log: h.log, writeFile: h.writeFile, removeFile: h.removeFile, envName: "stg" });
+  assert.equal(r.item, "ai-job-search-records-stg");
+  assert.ok(!h.calls.some((c) => c.line.startsWith("op vault create")), "snapshot exit 0: no vault create");
+  assert.ok(h.calls.some((c) => c.line.includes("item delete ai-job-search-records-stg")), "the older stg copy is archived");
+  assert.equal(h.created[0].item.title, "ai-job-search-records-stg");
+  assert.equal(h.created[0].item.fields.find((f) => f.id === "hostname").value, "dashboard-stg.example.com");
+
+  const dup = recordsHarness({ listMode: "duplicate" });
+  await assert.rejects(storeRecordsCredentials({ env: { ...env, OP_VAULT_APP: "app-vault" }, exec: dup.exec, fetchFn: dup.fetchFn, log: dup.log, writeFile: dup.writeFile, removeFile: dup.removeFile }), /More than one vault matches/);
+  assert.ok(!dup.calls.some((c) => c.line.startsWith("op vault create")));
+  assert.equal(dup.created.length, 0);
+
+  // getVaultSnapshot itself: exit-0 JSON parses, not-found is created once, duplicate throws.
+  const okCalls = [];
+  assert.deepEqual(getVaultSnapshot("v", { exec: (cmd, args) => { okCalls.push([cmd, ...args].join(" ")); return '[{"title":"a"}]'; } }), [{ title: "a" }]);
+  assert.ok(!okCalls.some((l) => l.includes("vault create")));
 });
 
 test("records-credentials: refuses to write consumer credentials into the deploy vault", async () => {
@@ -451,51 +575,76 @@ test("parseArgs: --records-credentials", () => {
   assert.equal(parseArgs([]).recordsCredentials, false);
 });
 
-// --- bootstrap scripts (scripts/setup.ps1, scripts/setup.sh, mise.toml): structural, offline ---
-// The Windows bootstrap cannot run against a live `op` in tests, so pin the
-// shapes that broke live once: template-file item creation on Windows, one
-// upfront vault snapshot instead of per-item lookups, no duplicate vaults,
-// and a single-process preflight.
+// --- thin shell wrappers + mise tasks (scripts/setup.ps1, scripts/setup.sh, scripts/apply.mjs, mise.toml): structural, offline ---
+// All bootstrap/apply logic lives in deploy/setup.mjs and scripts/apply.mjs
+// (covered behaviourally in test/setup.test.mjs); these pin the thin shapes.
 const setupPs1 = readFileSync(new URL("../scripts/setup.ps1", import.meta.url), "utf8");
 const setupSh = readFileSync(new URL("../scripts/setup.sh", import.meta.url), "utf8");
+const setupMjs = readFileSync(new URL("../deploy/setup.mjs", import.meta.url), "utf8");
 const miseToml = readFileSync(new URL("../mise.toml", import.meta.url), "utf8");
 
-test("setup.ps1: creates items from a BOM-free --template file, never via redirected stdin", () => {
-  assert.match(setupPs1, /op item create --vault \$VaultName --template \$tmpFile/);
-  assert.match(setupPs1, /\[Text\.UTF8Encoding\]::new\(\$false\)/);
-  assert.doesNotMatch(setupPs1, /item', 'create', '--vault', \$VaultName, '-'/);
+test("setup.mjs: keeps the safety shapes that broke live once (snapshot, --template, token-only retry)", () => {
+  assert.match(setupMjs, /getVaultSnapshot\(vault, \{ exec, createIfMissing: true \}\)/);
+  assert.match(setupMjs, /getVaultSnapshot/);
+  assert.match(setupMjs, /--template/);
+  assert.match(setupMjs, /0o600/);
+  assert.match(setupMjs, /BOOTSTRAP_TOKEN/);
+  assert.match(setupMjs, /refs\.length > 1/);
 });
 
-test("setup.ps1: one upfront vault snapshot decides existence; no per-item lookups, no blind vault create", () => {
-  assert.match(setupPs1, /op item list --vault \$VaultName --format json/);
-  assert.match(setupPs1, /More than one vault matches/);
-  assert.match(setupPs1, /RequestDelegatedSession/);
-  assert.match(setupPs1, /isn't a vault\|vault not found\|could not find vault\|does not have a vault/);
-  assert.match(setupPs1, /Get-VaultSnapshot \$vault -CreateIfMissing/);
-  assert.doesNotMatch(setupPs1, /Test-OpItem/);
-  assert.doesNotMatch(setupPs1, /op item get/);
-  assert.doesNotMatch(setupPs1, /op vault create \$vault \*>/);
-});
-
-test("setup.ps1: reads only needed values from existing items, with a token-only tiered retry", () => {
-  assert.match(setupPs1, /function Get-ExistingValues\(\[string\] \$VaultName, \[switch\] \$NeedToken, \[switch\] \$NeedHostname, \[switch\] \$NeedEmails, \[switch\] \$NeedTfe\)/);
-  assert.match(setupPs1, /NeedToken -and \(Test-ExistingItem \$tokenItemName\)/);
-  assert.match(setupPs1, /NeedTfe -and \(Test-ExistingItem \$tfeItemName\)/);
-  assert.match(setupPs1, /if \(\$refs\.Count -eq 0\) \{ return \$result \}/);
-  assert.match(setupPs1, /BOOTSTRAP_TOKEN=op:\/\//);
-  assert.match(setupPs1, /\$refs\.Count -gt 1/);
-});
-
-test("setup.ps1: wraps the self-call in op run only when app/.env holds op:// references", () => {
-  assert.match(setupPs1, /Get-Content \$envFile -Raw/);
+test("setup.ps1: thin wrapper keeps every parameter and delegates to node deploy/setup.mjs", () => {
+  for (const p of ["TargetVault", "Source", "Vault", "Hostname", "Emails", "Repo", "GuestLocal", "TokenItem", "KeepServiceAccount", "SkipPreflight", "DryRun", "BootstrapOnly"]) {
+    assert.ok(setupPs1.includes(`$${p}`), `keeps -$p`);
+  }
+  assert.match(setupPs1, /mise trust/);
+  assert.match(setupPs1, /mise install/);
+  assert.match(setupPs1, /\$BootstrapOnly/);
+  assert.match(setupPs1, /\$DryRun/);
+  assert.match(setupPs1, /node deploy\/setup\.mjs/);
+  assert.match(setupPs1, /op run --env-file \.env --/);
+  assert.doesNotMatch(setupPs1, /--no-masking/, "outer wrapper keeps masking; only the inner getExistingValues op run disables it");
   assert.match(setupPs1, /-match 'op:\/\//);
+  assert.match(setupPs1, /mise run settings/);
+  assert.match(setupPs1, /mise run preflight/);
+  assert.match(setupPs1, /\$SkipPreflight/);
+  assert.ok(setupPs1.split("\n").length < 110, "stays a thin wrapper, not a second implementation");
+  assert.doesNotMatch(setupPs1, /function Get-VaultSnapshot|function Invoke-OpCreate|op item get/);
 });
 
-test("setup.sh: vault creation is guarded by the vault-get error, never a blind fallthrough", () => {
-  assert.match(setupSh, /op vault get "\$VAULT"/);
-  assert.match(setupSh, /More than one vault matches/);
-  assert.match(setupSh, /RequestDelegatedSession/);
-  assert.doesNotMatch(setupSh, /op vault get "\$VAULT" >\/dev\/null 2>&1 \|\| op vault create/);
+test("setup.sh: thin bash wrapper delegating to node deploy/setup.mjs with all args", () => {
+  assert.match(setupSh, /exec node deploy\/setup\.mjs "\$@"/);
+  assert.ok(setupSh.split("\n").length < 15);
+  assert.doesNotMatch(setupSh, /op vault|op item|gh secret/);
+});
+
+test("apply.mjs: refuses (exit 2, nothing executed) without usage_confirm_apply; confirmed runs plan-and-apply once", () => {
+  assert.deepEqual(parseApplyArgs([]), { envName: "prd", planAndApply: true });
+  assert.equal(parseApplyArgs(["--env", "stg"]).envName, "stg");
+  assert.equal(parseApplyArgs(["--env=stg"]).envName, "stg");
+  let executed = false;
+  const errors = [];
+  const refused = runApply({ argv: ["--env", "stg"], env: {}, exec: () => { executed = true; return { status: 0 }; }, errorLog: (m) => errors.push(m) });
+  assert.equal(refused, 2);
+  assert.equal(executed, false, "with-settings.mjs (and therefore op) is never reached");
+  assert.match(errors[0], /--confirm-apply/);
+  assert.match(errors[0], /plan-stg/);
+
+  const seen = [];
+  const ok = runApply({ argv: ["--env=stg"], env: { usage_confirm_apply: "true" }, exec: (cmd, args) => { seen.push([cmd, ...args].join(" ")); return { status: 0 }; }, errorLog: () => {} });
+  assert.equal(ok, 0);
+  assert.deepEqual(seen, ["node deploy/with-settings.mjs node deploy/deploy.mjs --plan-and-apply --env stg"]);
+  const seenPrd = [];
+  runApply({ argv: [], env: { usage_confirm_apply: "true" }, exec: (cmd, args) => { seenPrd.push([cmd, ...args].join(" ")); return { status: 3 }; } });
+  assert.deepEqual(seenPrd, ["node deploy/with-settings.mjs node deploy/deploy.mjs --plan-and-apply"]);
+});
+
+test("mise.toml: setup/apply run the Node entrypoints directly on every OS", () => {
+  const setupTask = miseToml.slice(miseToml.indexOf("[tasks.setup]"), miseToml.indexOf("[tasks.preflight-names]"));
+  assert.match(setupTask, /run = "node deploy\/setup\.mjs"/);
+  assert.doesNotMatch(setupTask, /run_windows/);
+  assert.match(miseToml, /\[tasks\.apply\][\s\S]*?run = "node scripts\/apply\.mjs"/);
+  assert.match(miseToml, /\[tasks\.apply-stg\][\s\S]*?run = "node scripts\/apply\.mjs --env stg"/);
+  assert.doesNotMatch(miseToml, /bash scripts\/apply/);
 });
 
 test("mise.toml: preflight is one --preflight process; the separate CI steps stay", () => {

@@ -2,7 +2,7 @@
 // Spike verification runner for the records API (no dependencies).
 //
 //   node scripts/spike_verify.mjs --url https://dashboard.example.com --mode s1 [--iterations 100]
-//   node scripts/spike_verify.mjs --url https://dashboard.example.com --mode s2 [--iterations 10]
+//   node scripts/spike_verify.mjs --url https://dashboard.example.com --mode s2 [--iterations 10] [--rows 50]
 //   ... [--single-header] [--no-auth-headers]
 //
 // S1 is the concurrent-write race: two writers post with the same expect_head_seq; exactly one must
@@ -74,26 +74,51 @@ export function headSeq(body) {
 
 const rootOf = (baseUrl) => String(baseUrl || "").replace(/\/+$/, "");
 
-function eventPayload(expectHeadSeq, roleId) {
+/** A valid synthetic roles projection row (see src/routes/events.mjs validateRoleProjection). */
+export function roleProjectionFor(roleId) {
   return {
-    expect_head_seq: expectHeadSeq,
-    rows: [
-      {
-        date: new Date().toISOString().slice(0, 10),
-        id: roleId,
-        type: "set",
-        company: "Spike",
-        role: roleId,
-        field: "status",
-        value: "drafted",
-        note: "spike_verify S1",
-        artifact: "",
-        commit: "",
-      },
-    ],
-    roles: [],
+    id: roleId,
+    status: "drafted",
+    company: "Spike",
+    role: roleId,
+    job_key: "",
   };
 }
+export const syntheticRole = roleProjectionFor;
+
+/** One synthetic event row matching src/routes/events.mjs validateEventRow. */
+export function syntheticEventRow(id, note = "spike_verify S1") {
+  return {
+    date: new Date().toISOString().slice(0, 10),
+    id,
+    type: "set",
+    company: "Spike",
+    role: id,
+    field: "status",
+    value: "drafted",
+    note,
+    artifact: "",
+    commit: "",
+  };
+}
+
+/** `count` synthetic event rows with conflict-free ids under one run prefix. */
+export function syntheticRows(count, prefix) {
+  return Array.from({ length: count }, (_, j) => syntheticEventRow(`${prefix}-${j}`, "spike_verify S2"));
+}
+export const buildSyntheticRows = syntheticRows;
+
+export function eventPayload(expectHeadSeq, roleId) {
+  return {
+    expect_head_seq: expectHeadSeq,
+    rows: [syntheticEventRow(roleId, "spike_verify S1")],
+    // S1 exercises expect_head_seq AND the roles projection write in one
+    // transaction (Assumption A3), so the winner's batch carries a
+    // projection alongside its event rows instead of an empty roles list.
+    roles: [roleProjectionFor(roleId)],
+  };
+}
+export const buildEventPayload = eventPayload;
 
 async function postEvent(fetchFn, url, headers, expectHeadSeq, roleId) {
   const res = await fetchFn(url, {
@@ -178,28 +203,62 @@ const round = (v) => (v === null ? "-" : `${Math.round(v * 100) / 100}`);
  * exist yet are kept in the table with their status (pre-Phase-3 / pre-Phase-4), not treated as a
  * failure. CPU time is not measurable from the client: read it in the Workers dashboard.
  */
-export async function runSpikeS2({ baseUrl, headers = {}, fetchFn = fetch, samples = 10, now = () => performance.now(), log = () => {} }) {
+export async function runSpikeS2({ baseUrl, headers = {}, fetchFn = fetch, samples = 10, rows = 50, runId, now = () => performance.now(), log = () => {} }) {
   if (!Number.isInteger(samples) || samples < 1) throw new SpikeError("samples must be a positive integer.");
+  if (!Number.isInteger(rows) || rows < 1 || rows > 500) throw new SpikeError("rows must be an integer between 1 and 500.");
   const root = rootOf(baseUrl);
+  const stamp = runId !== undefined ? String(runId) : String(Date.now());
   const targets = [
     { name: "GET /api/health", path: "/api/health", init: { method: "GET" } },
     { name: "GET /api/jobs?limit=100", path: "/api/jobs?limit=100", init: { method: "GET" }, phase: "Phase 3" },
-    { name: "POST /api/events", path: "/api/events", init: { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ expect_head_seq: -1, rows: [], roles: [] }) }, phase: "Phase 4" },
+    { name: "POST /api/events", path: "/api/events", phase: "Phase 4" },
   ];
 
   const results = [];
   for (const target of targets) {
     const times = [];
     let status = null;
+    let postHead = null;
+    let headFetched = false;
     for (let i = 0; i < samples; i += 1) {
+      let init = target.init || { method: "GET" };
+      if (target.path === "/api/events" && target.init === undefined) {
+        // Real 50-row (default) write probe (Assumption A4): fetch the
+        // current head_seq first, then post a valid batch against it with
+        // conflict-free synthetic ids instead of an empty rows list (HTTP 400).
+        if (!headFetched) {
+          headFetched = true;
+          try {
+            const headRes = await fetchFn(`${root}/api/events?limit=1`, { method: "GET", headers });
+            postHead = headSeq(await readJson(headRes));
+            await drain(headRes);
+          } catch { postHead = null; }
+        }
+        init = {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            expect_head_seq: postHead ?? 0,
+            rows: syntheticRows(rows, `spike-s2-${stamp}-${i}`),
+            roles: [],
+          }),
+        };
+      }
       const start = now();
-      const res = await fetchFn(`${root}${target.path}`, { ...target.init, headers: { ...headers, ...(target.init.headers || {}) } });
+      const res = await fetchFn(`${root}${target.path}`, { ...init, headers: { ...headers, ...(init.headers || {}) } });
       times.push(now() - start);
       status = res.status;
-      await drain(res);
+      if (init.method === "POST") {
+        const body = await readJson(res);
+        const newHead = headSeq(body);
+        if (newHead !== null) postHead = newHead;
+        else if (status >= 200 && status < 300 && postHead !== null) postHead += rows;
+      } else {
+        await drain(res);
+      }
     }
     const available = status !== 404 && status !== 501;
-    const row = { name: target.name, status, available, phase: target.phase, ...summarize(times) };
+    const row = { name: target.name, status, available, phase: target.phase, ...(target.path === "/api/events" && target.init === undefined ? { rows } : {}), ...summarize(times) };
     results.push(row);
     log(`${row.name}: HTTP ${row.status}${row.available ? "" : ` (not available yet${row.phase ? `, ${row.phase}` : ""})`} - p50 ${round(row.p50)} ms, p95 ${round(row.p95)} ms, max ${round(row.max)} ms`);
   }
@@ -216,18 +275,22 @@ export async function runSpikeS2({ baseUrl, headers = {}, fetchFn = fetch, sampl
 
 /** Parse the spike CLI flags. */
 export function parseArgs(argv) {
-  const args = { url: null, mode: null, iterations: null, singleHeader: false, noAuthHeaders: false };
+  const args = { url: null, mode: null, iterations: null, rows: null, singleHeader: false, noAuthHeaders: false };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--single-header") args.singleHeader = true;
     else if (arg === "--no-auth-headers") args.noAuthHeaders = true;
-    else if (["--url", "--mode", "--iterations"].includes(arg)) {
-      const value = argv[++i];
-      if (value === undefined) throw new SpikeError(`${arg} needs a value.`);
-      if (arg === "--iterations") {
+    else if (["--url", "--mode", "--iterations", "--rows"].includes(arg) || arg.startsWith("--rows=") || arg.startsWith("--iterations=")) {
+      const eqName = arg.includes("=") ? arg.slice(0, arg.indexOf("=")) : arg;
+      const value = arg.includes("=") ? arg.slice(arg.indexOf("=") + 1) : argv[++i];
+      if (value === undefined) throw new SpikeError(`${eqName} needs a value.`);
+      if (eqName === "--iterations") {
         if (!/^\d+$/.test(value) || Number(value) < 1) throw new SpikeError("--iterations must be a positive integer.");
         args.iterations = Number(value);
-      } else args[arg.slice(2)] = value;
+      } else if (eqName === "--rows") {
+        if (!/^\d+$/.test(value) || Number(value) < 1 || Number(value) > 500) throw new SpikeError("--rows must be an integer between 1 and 500.");
+        args.rows = Number(value);
+      } else args[eqName.slice(2)] = value;
     } else throw new SpikeError(`Unknown argument ${arg}.`);
   }
   if (!args.url) throw new SpikeError("--url is required (for example https://dashboard.example.com).");
@@ -243,7 +306,7 @@ async function main(argv) {
     const result = await runSpikeS1({ ...options, iterations: args.iterations ?? 100, log: console.log });
     console.log(`S1 PASS: head_seq ${result.initialHead} -> ${result.finalHead} over ${result.iterations} concurrent pairs.`);
   } else {
-    await runSpikeS2({ ...options, samples: args.iterations ?? 10, log: console.log });
+    await runSpikeS2({ ...options, samples: args.iterations ?? 10, rows: args.rows ?? 50, log: console.log });
   }
 }
 

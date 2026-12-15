@@ -20,9 +20,10 @@
 // Optional: CLOUDFLARE_ACCOUNT_ID (default: the account that owns the hostname's zone), CLOUDFLARE_ACCESS_TEAM_NAME (default:
 // the zone's first label; used only when the account has no Zero Trust team yet)
 // The R2 S3 credentials OpenTofu needs for its state are derived from the same API token, so no second secret exists.
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { appendFileSync, existsSync, readFileSync, rmSync, statSync, readdirSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
@@ -49,13 +50,39 @@ export function backendConfigArgs(envName) {
   return envName === "stg" ? ["-backend-config=key=ai-job-search/stg.tfstate"] : [];
 }
 
+/** The stg hostname derived from the prd hostname: `<first-label>-stg.<rest>`, one label deep. */
+export function stgHostname(host) {
+  const h = String(host || "").trim().toLowerCase();
+  if (!h) return h;
+  const dot = h.indexOf(".");
+  return dot === -1 ? `${h}-stg` : `${h.slice(0, dot)}-stg${h.slice(dot)}`;
+}
+
+/** The effective hostname for an environment: the explicit stg override when set, else the derived one. */
+export function hostFor(env, envName = "prd") {
+  if (envName === "stg") return (env.CLOUDFLARE_HOSTNAME_STG || stgHostname(env.CLOUDFLARE_HOSTNAME || "")).toLowerCase();
+  return (env.CLOUDFLARE_HOSTNAME || "").toLowerCase();
+}
+
+/** The 1Password records-consumer item for an environment. */
+export function recordsItemFor(envName = "prd") {
+  return envName === "stg" ? "ai-job-search-records-stg" : "ai-job-search-records";
+}
+
+function resolveEnvName(envNameOrOpts, fallback = "prd") {
+  if (typeof envNameOrOpts === "string" && envNameOrOpts) return envNameOrOpts;
+  if (envNameOrOpts && typeof envNameOrOpts === "object" && envNameOrOpts.envName) return envNameOrOpts.envName;
+  return fallback;
+}
+
 /** Parse the CLI flags shared by the entry point and the tests. */
 export function parseArgs(argv) {
-  const args = { apply: false, dryRun: false, recordsCredentials: false, envName: "prd" };
+  const args = { apply: false, dryRun: false, recordsCredentials: false, planAndApply: false, envName: "prd" };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--apply") args.apply = true;
     else if (arg === "--dry-run") args.dryRun = true;
+    else if (arg === "--plan-and-apply") args.planAndApply = true;
     else if (arg === "--records-credentials") args.recordsCredentials = true;
     else if (arg === "--env" || arg.startsWith("--env=")) {
       const value = arg === "--env" ? argv[++i] : arg.slice("--env=".length);
@@ -77,13 +104,15 @@ const SETTINGS = [
   { name: "CLOUDFLARE_HOSTNAME", kind: "secret" },
   { name: "CLOUDFLARE_ACCESS_ALLOWED_EMAILS", kind: "secret" },
 ];
-const VALUE_RULES = {
+export const VALUE_RULES = {
   CLOUDFLARE_HOSTNAME: [(v) => /^[a-z0-9]([a-z0-9.-]*[a-z0-9])?\.[a-z]{2,}$/.test(v.toLowerCase()), "Must be a hostname such as dashboard.example.com (no https://, no path)."],
+  CLOUDFLARE_HOSTNAME_STG: [(v) => /^[a-z0-9]([a-z0-9.-]*[a-z0-9])?\.[a-z]{2,}$/.test(v.toLowerCase()), "Must be a hostname such as dashboard-stg.example.com (no https://, no path)."],
   CLOUDFLARE_ACCESS_ALLOWED_EMAILS: [(v) => { const e = v.split(",").map((s) => s.trim()).filter(Boolean); return e.length > 0 && e.every((x) => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(x)); }, "Must be comma-separated email addresses."],
 };
 const HELP = {
   CLOUDFLARE_API_TOKEN: "Create the token (app/DEPLOY.md step 1) and save it.",
   CLOUDFLARE_HOSTNAME: "A hostname on a zone in your Cloudflare account, for example dashboard.example.com.",
+  CLOUDFLARE_HOSTNAME_STG: "Optional hostname for the stg environment, for example dashboard-stg.example.com. Unset derives it from CLOUDFLARE_HOSTNAME.",
   CLOUDFLARE_ACCESS_ALLOWED_EMAILS: "The email address(es) allowed to sign in, comma-separated.",
 };
 
@@ -100,7 +129,8 @@ export const OP_ITEMS = {
   TF_ENCRYPTION: "ai-job-search-tf-encryption",
 };
 
-export function envProblems(env) {
+export function envProblems(env, envNameOrOpts) {
+  const envName = resolveEnvName(envNameOrOpts);
   const problems = [];
   const miss = (name, kind, fix) => problems.push({ name, kind, fix });
   const op = secretsMode(env) === "onepassword";
@@ -111,19 +141,28 @@ export function envProblems(env) {
     if (!value) miss(name, k, `${pre}${HELP[name]}`);
     else if (VALUE_RULES[name] && !VALUE_RULES[name][0](value)) miss(name, k, `${pre}${VALUE_RULES[name][1]}`);
   }
+  if (env.CLOUDFLARE_HOSTNAME_STG && !VALUE_RULES.CLOUDFLARE_HOSTNAME_STG[0](env.CLOUDFLARE_HOSTNAME_STG)) {
+    miss("CLOUDFLARE_HOSTNAME_STG", op ? "environment" : "variable", HELP.CLOUDFLARE_HOSTNAME_STG);
+  }
   const teamName = (env.CLOUDFLARE_ACCESS_TEAM_NAME || "").toLowerCase();
   if (teamName && !/^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$/.test(teamName)) miss("CLOUDFLARE_ACCESS_TEAM_NAME", "variable", "Optional; must be a short lowercase name (letters, digits, hyphens), or delete it.");
+  void envName;
   return problems;
 }
 
-export function checkEnv(env) {
-  const problems = envProblems({ ...env, OP_VAULT_BOOTSTRAP: "" });
+export function checkEnv(env, envNameOrOpts) {
+  const envName = resolveEnvName(envNameOrOpts);
+  const problems = envProblems({ ...env, OP_VAULT_BOOTSTRAP: "" }, envName);
   if (problems.length) {
     const absent = problems.filter((p) => !env[p.name]).map((p) => p.name);
     throw new DeployError(absent.length ? `Missing environment variables: ${absent.join(", ")}` : problems.map((p) => `${p.name}: ${p.fix}`).join(" "));
   }
   const emails = env.CLOUDFLARE_ACCESS_ALLOWED_EMAILS.split(",").map((s) => s.trim()).filter(Boolean);
-  return { account: env.CLOUDFLARE_ACCOUNT_ID || "", host: env.CLOUDFLARE_HOSTNAME.toLowerCase(), emails, teamName: (env.CLOUDFLARE_ACCESS_TEAM_NAME || "").toLowerCase() };
+  const host = hostFor(env, envName);
+  const prdHost = (env.CLOUDFLARE_HOSTNAME || "").toLowerCase();
+  const stgHost = envName === "stg" ? host : (env.CLOUDFLARE_HOSTNAME_STG ? env.CLOUDFLARE_HOSTNAME_STG.toLowerCase() : stgHostname(prdHost));
+  const hostnames = [...new Set([prdHost, stgHost].filter(Boolean))];
+  return { account: env.CLOUDFLARE_ACCOUNT_ID || "", host, hostname: host, hostnames, hostnameStg: stgHost, hostStg: stgHost, emails, teamName: (env.CLOUDFLARE_ACCESS_TEAM_NAME || "").toLowerCase() };
 }
 
 // Reports go to the job summary and, for pull requests, a comment file the workflow posts. Nothing personal is written:
@@ -136,19 +175,23 @@ function makeReport(env, writeFile = writeFileSync) {
 }
 export function redact(text, c) {
   let out = text;
-  for (const v of [c.host, ...c.emails].filter(Boolean)) out = out.split(v).join("***");
+  const values = [c?.host, c?.hostname, c?.hostStg, c?.hostnameStg, ...(c?.hostnames || []), ...(c?.emails || [])].filter(Boolean);
+  for (const v of [...new Set(values)].sort((a, b) => b.length - a.length)) out = out.split(v).join("***");
   return out;
 }
 
 const settingsUrl = (env, kind) => `https://github.com/${env.GITHUB_REPOSITORY || "<owner>/<repo>"}/settings/${kind === "secret" ? "secrets" : "variables"}/actions/new`;
 
 /** Step 1 of CI: which settings are missing or malformed, and exactly where to set them. Throws if any. */
-export function preflightNames(env, report = makeReport(env)) {
-  const problems = envProblems(env);
+export function preflightNames(env, report = makeReport(env), envNameOrOpts) {
+  let envName = resolveEnvName(envNameOrOpts);
+  if (report && typeof report !== "function") { envName = resolveEnvName(report, envName); report = report.report || makeReport(env); }
+  const problems = envProblems(env, envName);
   if (env.PF_CONFIG_ERROR) problems.unshift({ name: "OP_VAULT_BOOTSTRAP", kind: "conflict", fix: env.PF_CONFIG_ERROR });
   const op = secretsMode(env) === "onepassword" && !env.PF_CONFIG_ERROR;
   const mode = op ? `1Password (OP_VAULT_BOOTSTRAP=${env.OP_VAULT_BOOTSTRAP}, read by op run from app/1password.env)` : "environment variables, GitHub secrets in CI (OP_VAULT_BOOTSTRAP not set)";
   const rows = SETTINGS.map(({ name, kind }) => `| \`${name}\` | ${op ? "1Password item" : kind} | ${problems.some((p) => p.name === name) ? "❌ missing or invalid" : "✅ set"} |`);
+  if (env.CLOUDFLARE_HOSTNAME_STG) rows.push(`| \`CLOUDFLARE_HOSTNAME_STG\` | ${op ? "1Password item" : "variable"} | ${problems.some((p) => p.name === "CLOUDFLARE_HOSTNAME_STG") ? "❌ missing or invalid" : "✅ set"} |`);
   const head = `Settings source: **${mode}**.\n\n`;
   if (!problems.length) {
     report(`### Preflight: settings\n\n${head}| Name | Where | Status |\n| --- | --- | --- |\n${rows.join("\n")}`, { comment: false });
@@ -174,9 +217,12 @@ const PROBES = [
 ];
 
 /** Step 2 of CI: the token is live, sees the zone, and can reach every API the deploy uses. Read-only probes. */
-export async function preflightToken(env, { fetchFn = fetch, report = makeReport(env) } = {}) {
+export async function preflightToken(env, { fetchFn = fetch, report = makeReport(env), envName = "prd" } = {}) {
   const api = makeApi(env, fetchFn);
-  const c = { host: (env.CLOUDFLARE_HOSTNAME || "").toLowerCase(), emails: [] };
+  const host = hostFor(env, envName);
+  const prdHost = (env.CLOUDFLARE_HOSTNAME || "").toLowerCase();
+  const stgHost = envName === "stg" ? host : (env.CLOUDFLARE_HOSTNAME_STG ? env.CLOUDFLARE_HOSTNAME_STG.toLowerCase() : stgHostname(prdHost));
+  const c = { host, hostname: host, hostStg: stgHost, hostnameStg: stgHost, hostnames: [...new Set([prdHost, stgHost].filter(Boolean))], emails: [] };
   const problems = []; const warnings = []; const oks = [];
   const fail = (m) => problems.push(m);
   let zone = null;
@@ -214,9 +260,9 @@ export async function preflightToken(env, { fetchFn = fetch, report = makeReport
 /** Both preflight steps in one process, so `mise run preflight` resolves the 1Password settings once (`op run` runs in
  * with-settings.mjs around this process) instead of once per step. The names step still fails first, before any
  * Cloudflare call, exactly as the separate CI steps do. */
-export async function preflight(env, { fetchFn = fetch, report = makeReport(env) } = {}) {
-  preflightNames(env, report);
-  return preflightToken(env, { fetchFn, report });
+export async function preflight(env, { fetchFn = fetch, report = makeReport(env), envName = "prd" } = {}) {
+  preflightNames(env, report, envName);
+  return preflightToken(env, { fetchFn, report, envName });
 }
 
 export function makeApi(env, fetchFn = fetch) {
@@ -243,6 +289,74 @@ export async function findZone(api, host) {
     if (zone) return { id: zone.id || "", name: zone.name, account: zone.account?.id || "" };
   }
   throw new DeployError(`No Cloudflare zone found for ${host}. Its domain must already be in the Cloudflare account, and the API token needs Zone: Read on it.`);
+}
+
+const VAULT_DUP_RE = /More than one vault matches/;
+const VAULT_AUTH_RE = /RequestDelegatedSession|not signed in|locked|account is not signed in|authorization/i;
+const VAULT_NOT_FOUND_RE = /isn't a vault|vault not found|could not find vault|does not have a vault/i;
+
+function execResultText(result) {
+  if (result == null) return "";
+  if (typeof result === "string") return result;
+  if (Array.isArray(result)) return "";
+  if (typeof result === "object") return [result.stderr, result.stdout, result.output, result.message].filter(Boolean).join("\n");
+  return String(result);
+}
+function execResultStatus(result) {
+  if (result && typeof result === "object" && !Array.isArray(result)) {
+    if (typeof result.status === "number") return result.status;
+    if (typeof result.exitCode === "number") return result.exitCode;
+  }
+  return undefined;
+}
+
+/**
+ * One upfront snapshot of a 1Password vault via `op item list --vault <vault> --format json`.
+ * Exit 0 means the vault exists and is unique (never creates another). Duplicate-vault and
+ * auth/session errors fail fast with their stderr; only a genuine vault-not-found creates the
+ * vault (once, when createIfMissing). Accepts getVaultSnapshot(vault, {exec, createIfMissing})
+ * or getVaultSnapshot({vault, exec, createIfMissing}); exec has the defaultExec shape.
+ */
+export function getVaultSnapshot(vaultOrOpts, optsArg = {}) {
+  let vault; let opts;
+  if (typeof vaultOrOpts === "string") { vault = vaultOrOpts; opts = typeof optsArg === "function" ? { exec: optsArg } : (optsArg || {}); }
+  else { opts = vaultOrOpts || {}; vault = opts.vault || opts.name || opts.vaultName; }
+  if (!vault) throw new DeployError("getVaultSnapshot needs a vault name.");
+  const exec = opts.exec || defaultExec;
+  const createIfMissing = opts.createIfMissing ?? opts.create ?? true;
+  const classify = (text, cause) => {
+    const fail = (msg) => {
+      const err = new DeployError(msg || "op item list failed");
+      if (cause?.stderr) err.stderr = cause.stderr;
+      if (cause?.status) err.status = cause.status;
+      throw err;
+    };
+    if (VAULT_DUP_RE.test(text) || VAULT_AUTH_RE.test(text)) fail(text.trim() || cause?.message);
+    if (VAULT_NOT_FOUND_RE.test(text)) {
+      if (!createIfMissing) return [];
+      const created = exec("op", ["vault", "create", vault], { capture: true, captureStderr: true });
+      const st = execResultStatus(created);
+      if (st !== undefined && st !== 0) throw new DeployError(execResultText(created) || `op vault create ${vault} failed`);
+      return [];
+    }
+    fail(text.trim() || cause?.message);
+  };
+  let result;
+  try {
+    result = exec("op", ["item", "list", "--vault", vault, "--format", "json"], { capture: true, captureStderr: true });
+  } catch (e) {
+    const text = [e?.stderr, e?.stdout, e?.message].filter(Boolean).join("\n");
+    return classify(text, e);
+  }
+  const status = execResultStatus(result);
+  if (status !== undefined && status !== 0) {
+    const text = execResultText(result);
+    return classify(text, new DeployError(text || `op item list --vault ${vault} failed`));
+  }
+  if (Array.isArray(result)) return result;
+  const text = execResultText(result).trim();
+  if (!text) return [];
+  try { const parsed = JSON.parse(text); return Array.isArray(parsed) ? parsed : parsed ? [parsed] : []; } catch { return []; }
 }
 
 /** R2's S3 credentials for an API token: access key id = the token's id, secret = SHA-256 hex of the token value. */
@@ -281,7 +395,7 @@ export async function run({ env, fetchFn = fetch, exec = defaultExec, log = cons
     const plan = planPath(envName);
     return existsSync(plan) && statSync(plan).mtimeMs >= Math.max(newest(INFRA, (f) => f.endsWith(".tf")), newest(WEB), newest(SRC));
   } }) {
-  const c = checkEnv(env);
+  const c = checkEnv(env, envName);
   const api = makeApi(env, fetchFn);
   const notes = [];
   const note = (m) => { notes.push(m); log(m); };
@@ -311,7 +425,7 @@ export async function run({ env, fetchFn = fetch, exec = defaultExec, log = cons
   else {
     note(`${apply ? "DO" : "NOTE"}: creating the OpenTofu state bucket ${STATE_BUCKET} with infra/bootstrap (empty, private, needed before planning)`);
     const boot = (args) => exec("tofu", [`-chdir=${BOOTSTRAP}`, ...args], { env: { ...tfEnv, TF_VAR_account_id: c.account, TF_VAR_state_bucket: STATE_BUCKET } });
-    writeFile(BOOT_OVERRIDE, `terraform {\n  backend "local" {\n    path = "${BOOT_LOCAL_STATE}"\n  }\n}\n`);
+    writeFile(BOOT_OVERRIDE, `terraform {\n  backend "local" {\n    path = "${BOOT_LOCAL_STATE.replace(/\\/g, "/")}"\n  }\n}\n`);
     try {
       boot(["init", "-input=false", "-reconfigure"]);
       boot(["apply", "-input=false", "-auto-approve"]);
@@ -369,6 +483,12 @@ export async function run({ env, fetchFn = fetch, exec = defaultExec, log = cons
   return { applied: true, host: c.host };
 }
 
+/** Plan, then apply that saved plan, inside one Node process so `op run` (in with-settings.mjs) runs only once. */
+export async function planAndApply(opts = {}) {
+  await run({ ...opts, apply: false, planAndApply: false });
+  return run({ ...opts, apply: true, planAndApply: false });
+}
+
 export const RECORDS_ITEM = "ai-job-search-records";
 
 /**
@@ -377,8 +497,8 @@ export const RECORDS_ITEM = "ai-job-search-records";
  * the Access service token's client id (username) and secret (credential, read from the encrypted OpenTofu state),
  * and its valid-from and expiry dates from Cloudflare. An older copy is archived. Never logs a secret.
  */
-export async function storeRecordsCredentials({ env, fetchFn = fetch, exec = defaultExec, log = console.log, envName = "prd" }) {
-  const c = checkEnv(env);
+export async function storeRecordsCredentials({ env, fetchFn = fetch, exec = defaultExec, log = console.log, envName = "prd", writeFile = writeFileSync, removeFile = (p) => rmSync(p, { force: true }), tmpDir = tmpdir() }) {
+  const c = checkEnv(env, envName);
   const vault = env.OP_VAULT_APP || "ai-job-search";
   if (vault === (env.OP_VAULT_BOOTSTRAP || "ai-job-search-bootstrap")) throw new DeployError("OP_VAULT_APP must differ from OP_VAULT_BOOTSTRAP: agents read the app vault and must never see the deploy token.");
   const api = makeApi(env, fetchFn);
@@ -401,18 +521,31 @@ export async function storeRecordsCredentials({ env, fetchFn = fetch, exec = def
     ...(day(st.created_at) ? [{ id: "validFrom", label: "valid from", type: "DATE", value: day(st.created_at) }] : []),
     ...(day(st.expires_at) ? [{ id: "expires", label: "expires", type: "DATE", value: day(st.expires_at) }] : []),
   ];
-  const ok = (args) => { try { exec("op", args, { capture: true }); return true; } catch { return false; } };
-  if (!ok(["vault", "get", vault])) { exec("op", ["vault", "create", vault], { capture: true }); log(`created 1Password vault ${vault}`); }
-  if (ok(["item", "get", RECORDS_ITEM, "--vault", vault])) exec("op", ["item", "delete", RECORDS_ITEM, "--vault", vault, "--archive"], { capture: true });
-  exec("op", ["item", "create", "--vault", vault, "-"], { capture: true, input: JSON.stringify({ title: RECORDS_ITEM, category: "API_CREDENTIAL", fields }) });
-  log(`stored ${RECORDS_ITEM} in vault ${vault}${day(st.expires_at) ? ` (service token expires ${day(st.expires_at)})` : ""}. Give agents a read-only service account on that vault only.`);
-  return { vault, item: RECORDS_ITEM, expires: day(st.expires_at) };
+  const itemName = recordsItemFor(envName);
+  const snapshot = getVaultSnapshot(vault, { exec, createIfMissing: true });
+  if (snapshot.some((it) => it && (typeof it === "string" ? it === itemName : it.title === itemName))) {
+    exec("op", ["item", "delete", itemName, "--vault", vault, "--archive"], { capture: true, captureStderr: true });
+  }
+  const tmpTemplate = join(tmpDir, `op-records-${randomBytes(8).toString("hex")}.json`);
+  try {
+    writeFile(tmpTemplate, JSON.stringify({ title: itemName, category: "API_CREDENTIAL", fields }), { encoding: "utf8", mode: 0o600 });
+    exec("op", ["item", "create", "--vault", vault, "--template", tmpTemplate], { capture: true, captureStderr: true });
+  } finally {
+    removeFile(tmpTemplate);
+  }
+  log(`stored ${itemName} in vault ${vault}${day(st.expires_at) ? ` (service token expires ${day(st.expires_at)})` : ""}. Give agents a read-only service account on that vault only.`);
+  return { vault, item: itemName, expires: day(st.expires_at) };
 }
 
-function defaultExec(cmd, args, { cwd, env, capture, input } = {}) {
-  const r = spawnSync(cmd, args, { cwd, env, input, encoding: "utf8", stdio: [input === undefined ? "ignore" : "pipe", capture ? "pipe" : "inherit", "inherit"] });
+export function defaultExec(cmd, args, { cwd, env, capture, captureStderr, input, shell } = {}) {
+  const useShell = shell ?? (process.platform === "win32" && cmd === "npx");
+  const r = spawnSync(cmd, args, { cwd, env, input, shell: useShell, encoding: "utf8", stdio: [input === undefined ? "ignore" : "pipe", capture ? "pipe" : "inherit", captureStderr ? "pipe" : "inherit"] });
   if (r.error?.code === "ENOENT") throw new DeployError(`${cmd} is not installed (see app/DEPLOY.md)`);
-  if (r.status !== 0) throw new DeployError(`${cmd} ${args.filter((a) => !a.startsWith("-chdir")).slice(0, 3).join(" ")} failed`);
+  if (r.status !== 0) {
+    const err = new DeployError(`${cmd} ${args.filter((a) => !a.startsWith("-chdir")).slice(0, 3).join(" ")} failed`);
+    err.stderr = r.stderr || ""; err.stdout = r.stdout || ""; err.status = r.status;
+    throw err;
+  }
   return r.stdout;
 }
 
@@ -422,13 +555,14 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     // 1Password mode: the values arrive inside op run, after the workflow's own masking step, and op masks only whole
     // values. Mask the hostname and each address on its own so none shows up in the log.
     if (process.env.GITHUB_ACTIONS && process.env.OP_VAULT_BOOTSTRAP) {
-      for (const v of [process.env.CLOUDFLARE_HOSTNAME, ...(process.env.CLOUDFLARE_ACCESS_ALLOWED_EMAILS || "").split(",")].map((x) => x?.trim()).filter(Boolean)) console.log(`::add-mask::${v}`);
+      for (const v of [process.env.CLOUDFLARE_HOSTNAME, process.env.CLOUDFLARE_HOSTNAME_STG, ...(process.env.CLOUDFLARE_ACCESS_ALLOWED_EMAILS || "").split(",")].map((x) => x?.trim()).filter(Boolean)) console.log(`::add-mask::${v}`);
     }
-    if (argv.includes("--preflight")) return preflight(process.env);
-    if (argv.includes("--preflight-names")) return preflightNames(process.env);
-    if (argv.includes("--preflight-token")) return preflightToken(process.env);
-    const { apply, dryRun, recordsCredentials, envName } = parseArgs(argv);
+    const { apply, dryRun, recordsCredentials, planAndApply: doPlanAndApply, envName } = parseArgs(argv);
+    if (argv.includes("--preflight")) return preflight(process.env, { envName });
+    if (argv.includes("--preflight-names")) return preflightNames(process.env, makeReport(process.env), envName);
+    if (argv.includes("--preflight-token")) return preflightToken(process.env, { envName });
     if (recordsCredentials) return storeRecordsCredentials({ env: process.env, envName });
+    if (doPlanAndApply) return planAndApply({ env: process.env, envName });
     return run({ env: process.env, apply, dryRun, envName });
   };
   main().catch((e) => {
