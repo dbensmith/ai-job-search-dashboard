@@ -78,13 +78,14 @@ dir = "{{config_root}}"
 usage = '''flag "--source <source>" help="env (plain variables; GitHub secrets in CI) or 1password (a 1Password vault)"
 flag "--vault <vault>" help="1Password vault for the deploy secrets (1password only; default ai-job-search-bootstrap, created if missing)"
 flag "--keep-service-account" help="1password only: do not create a new CI service account (re-runs)"
-flag "--token-item <item>" help="1password only: adopt an existing API Credential item (name or ID) holding the token; it is renamed ai-job-search-cloudflare-api-token"
+flag "--token-item <item>" help="1password only: adopt an existing API Credential item (name or ID) holding the token; it is renamed ai-job-search-cloudflare-deploy-token"
 flag "--hostname <hostname>" help="Dashboard hostname on a Cloudflare zone"
 flag "--emails <emails>" help="Sign-in emails, comma-separated"
 flag "--guest-local <name>" help="Guest alias before the @ (default job-search-guest; empty to skip)"
 flag "--repo <repo>" help="owner/name (default: this clone's repo)"
 '''
 run = "bash scripts/setup.sh"
+run_windows = 'powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup.ps1 -BootstrapOnly'
 
 # --- read-only against Cloudflare: need the settings (see `settings` below) ---------------------------------------
 # Every task below runs through deploy/with-settings.mjs: plain env, or `op run --env-file 1password.env` when OP_VAULT_BOOTSTRAP is set.
