@@ -227,17 +227,25 @@ if (-not $BootstrapOnly) {
     $target = FirstValue @($TargetVault, $Vault, $env:OP_VAULT_BOOTSTRAP, 'ai-job-search-bootstrap')
     $env:OP_VAULT_BOOTSTRAP = $target
 
+    # Native-argument passing varies by PowerShell version and can mangle
+    # comma-bearing values, so on the op-run branch they travel by environment
+    # (usage_emails / usage_guest_local, read by bootstrap mode) instead of argv.
+    $useOpRun = (Test-Path $envFile) -and -not $DryRun
     $bootArgs = @('-BootstrapOnly', '-Source', '1password', '-Vault', $target)
     if ($Hostname) { $bootArgs += @('-Hostname', $Hostname) }
     $emailsJoined = if ($Emails) { @($Emails) -join ',' } else { $null }
-    if ($emailsJoined) { $bootArgs += @('-Emails', $emailsJoined) }
+    if ($emailsJoined) {
+        if ($useOpRun) { $env:usage_emails = $emailsJoined }
+        else { $bootArgs += @('-Emails', $emailsJoined) }
+    }
     if ($Repo) { $bootArgs += @('-Repo', $Repo) }
-    if ($PSBoundParameters.ContainsKey('GuestLocal')) { $bootArgs += @('-GuestLocal', $GuestLocal) }
+    if ($PSBoundParameters.ContainsKey('GuestLocal')) {
+        if ($useOpRun) { $env:usage_guest_local = $GuestLocal }
+        else { $bootArgs += @('-GuestLocal', $GuestLocal) }
+    }
     if ($TokenItem) { $bootArgs += @('-TokenItem', $TokenItem) }
     if ($KeepServiceAccount) { $bootArgs += '-KeepServiceAccount' }
     if ($DryRun) { $bootArgs += '-DryRun' }
-
-    $useOpRun = (Test-Path $envFile) -and -not $DryRun
     $bootLabel = "setup.ps1 $($bootArgs -join ' ')"
     if ($useOpRun) { $bootLabel = "op run --env-file app/.env -- powershell $bootLabel" }
 
