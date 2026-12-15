@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { checkEnv, compatibilityDate, run, DeployError, STATE_BUCKET, envProblems, secretsMode, preflightNames, preflightToken, preflight, planDestroys, redact, parseArgs, planPath, planAndApply, stgHostname, hostFor, recordsItemFor, getVaultSnapshot, storeRecordsCredentials, RECORDS_ITEM, defaultExec } from "../deploy/deploy.mjs";
+import { checkEnv, compatibilityDate, run, DeployError, STATE_BUCKET, envProblems, secretsMode, preflightNames, preflightToken, preflight, planDestroys, redact, parseArgs, planPath, planAndApply, stgHostname, hostFor, recordsItemFor, getVaultSnapshot, storeRecordsCredentials, RECORDS_ITEM, defaultExec, migrateD1, runSpikes, fetchWithTransientRetry } from "../deploy/deploy.mjs";
 import { buildAuthHeaders, runSpikeS1, runSpikeS2, parseArgs as parseSpikeArgs, SpikeError } from "../scripts/spike_verify.mjs";
 import { runApply, parseApplyArgs } from "../scripts/apply.mjs";
 
@@ -113,7 +113,9 @@ test("CLOUDFLARE_D1_EXPORT_TOKEN is forwarded to OpenTofu when set and omitted w
 });
 
 test("parseArgs: defaults to prd, accepts stg (both forms), rejects anything else", () => {
-  assert.deepEqual(parseArgs([]), { apply: false, dryRun: false, recordsCredentials: false, planAndApply: false, envName: "prd" });
+  assert.deepEqual(parseArgs([]), { apply: false, dryRun: false, recordsCredentials: false, planAndApply: false, migrate: false, spikes: false, envName: "prd" });
+  assert.equal(parseArgs(["--migrate"]).migrate, true);
+  assert.equal(parseArgs(["--spikes", "--env", "stg"]).spikes, true);
   assert.equal(parseArgs(["--env", "stg"]).envName, "stg");
   assert.equal(parseArgs(["--env=stg"]).envName, "stg");
   assert.equal(parseArgs(["--apply", "--dry-run", "--env", "prd"]).apply, true);
@@ -284,7 +286,8 @@ test("apply: applies exactly the saved plan, with the settings as variables, and
   const t = tofuCmds(h)[0].env;
   assert.equal(t.TF_VAR_hostname, HOST);
   assert.equal(t.TF_VAR_allowed_emails, '["me@example.com","you@example.com"]');
-  assert.ok(!lines.some((l) => /wrangler/.test(l)), "the apply step never runs wrangler");
+  assert.ok(!lines.some((l) => /wrangler deploy/.test(l)), "the apply step never runs wrangler deploy (bundle validation is plan-only)");
+  assert.ok(lines.some((l) => l.includes("wrangler d1 execute job-search-data-prd --remote --yes --file migrations/0001_initial.sql")), "post-apply D1 migrations run automatically after tofu apply");
 });
 
 test("the dashboard page must be present before any plan or apply", async () => {
@@ -886,4 +889,229 @@ test("mise.toml: preflight is one --preflight process; the separate CI steps sta
   assert.doesNotMatch(preflightTask, /depends = \["preflight-names", "preflight-token"\]/);
   assert.match(miseToml, /\[tasks\.preflight-names\][\s\S]*?--preflight-names/);
   assert.match(miseToml, /\[tasks\.preflight-token\][\s\S]*?--preflight-token/);
+});
+
+// --- post-apply D1 migrations, transient smoke retries, stg spikes ---
+
+test("migrateD1: applies sorted .sql files remotely, captured and redacted; no-op when none/missing", async () => {
+  const calls = []; const logs = [];
+  const noise = `${HOST} ${EMAIL} acct`;
+  const exec = (cmd, args, opts = {}) => { calls.push({ cmd, args: [...args], opts }); return { stdout: `ran ${noise}`, stderr: `warn ${noise}`, status: 0 }; };
+  const r = await migrateD1({ env, envName: "stg", exec, fetchFn: fetcher(), log: (m) => logs.push(String(m)),
+    migrationsDir: "/fake/migrations", listDir: () => ["0002_second.sql", "notes.txt", "0001_initial.sql"] });
+  assert.deepEqual(r.files, ["0001_initial.sql", "0002_second.sql"]);
+  assert.deepEqual(calls.map((c) => c.args), [
+    ["wrangler", "d1", "execute", "job-search-data-stg", "--remote", "--yes", "--file", "migrations/0001_initial.sql"],
+    ["wrangler", "d1", "execute", "job-search-data-stg", "--remote", "--yes", "--file", "migrations/0002_second.sql"],
+  ]);
+  for (const c of calls) {
+    assert.equal(c.cmd, "npx");
+    assert.equal(c.opts.env.CLOUDFLARE_ACCOUNT_ID, "acct");
+    assert.equal(c.opts.env.WRANGLER_SEND_METRICS, "false");
+    assert.equal(c.opts.capture, true);
+    assert.equal(c.opts.captureStderr, true);
+    assert.ok(posix(c.opts.cwd).endsWith("/app"), "wrangler runs from app/");
+  }
+  const joined = logs.join("\n");
+  for (const v of [HOST, STG_HOST, EMAIL, "acct"]) assert.ok(!joined.includes(v), `migrateD1 leaked ${v}`);
+
+  // Reusing a context (as run() does) makes no zone/API lookup at all.
+  const ctxCalls = [];
+  const ctx = { ...checkEnv(env, "prd"), account: "acct" };
+  await migrateD1({ env, envName: "prd", exec: (cmd, args, opts) => { ctxCalls.push([cmd, ...args].join(" ")); return ""; },
+    fetchFn: async () => { throw new Error("must not be called"); }, log: () => {}, context: ctx, listDir: () => ["0001_initial.sql"] });
+  assert.deepEqual(ctxCalls, ["npx wrangler d1 execute job-search-data-prd --remote --yes --file migrations/0001_initial.sql"]);
+
+  for (const listDir of [() => [], () => { throw new Error("ENOENT"); }]) {
+    const noopLogs = []; let ran = 0;
+    const out = await migrateD1({ env, envName: "prd", exec: () => { ran += 1; return ""; }, fetchFn: fetcher(), log: (m) => noopLogs.push(String(m)), migrationsDir: "/fake/migrations", listDir });
+    assert.deepEqual(out.files, []);
+    assert.equal(ran, 0);
+    assert.match(noopLogs.join("\n"), /no D1 migrations/);
+  }
+});
+
+test("run({apply:true}): D1 migrations run automatically after tofu apply and before the smoke test", async () => {
+  for (const [envName, db] of [["prd", "job-search-data-prd"], ["stg", "job-search-data-stg"]]) {
+    const h = harness(); const logs = [];
+    const r = await run(base(h, { apply: true, envName, log: (m) => logs.push(String(m)), listDir: () => ["0001_initial.sql"], migrationsDir: "/fake/migrations", sleep: async () => {} }));
+    assert.equal(r.applied, true);
+    const lines = h.cmds.map((c) => c.line);
+    const applyIdx = lines.findIndex((l) => / apply -input=false .*dashboard.*\.tfplan$/.test(l));
+    const migIdx = lines.findIndex((l) => l.includes(`wrangler d1 execute ${db} --remote --yes --file migrations/0001_initial.sql`));
+    assert.ok(applyIdx !== -1 && migIdx > applyIdx, `${envName}: migration after tofu apply: ${lines.join("\n")}`);
+    const mig = h.cmds[migIdx];
+    assert.equal(mig.env.CLOUDFLARE_ACCOUNT_ID, "acct");
+    assert.equal(mig.opts.capture, true);
+    assert.equal(mig.opts.captureStderr, true);
+    assert.ok(!logs.join("\n").includes(HOST), "migration/smoke logs redact the hostname");
+  }
+});
+
+test("smoke test retries transient fetch errors and 525/526/530, then succeeds on a blocked response", async () => {
+  const h = harness(); const delays = []; const api = fetcher();
+  let hostAttempts = 0;
+  const fetchFn = async (url, init) => {
+    const u = String(url);
+    if (u.includes("api.cloudflare.com")) return api(url, init);
+    hostAttempts += 1;
+    if (hostAttempts === 1) throw new Error(`fetch failed (TLS) for https://${HOST}/`);
+    if (hostAttempts === 2) return new Response("", { status: 526 });
+    return new Response("", { status: 302, headers: { location: "https://team.cloudflareaccess.com/login" } });
+  };
+  const r = await run(base(h, { apply: true, fetchFn, listDir: () => [], smokeDelayMs: 7, sleep: async (ms) => { delays.push(ms); } }));
+  assert.equal(r.applied, true);
+  assert.equal(hostAttempts, 4, "one throw + one 526 retried for /, then a blocked /api/health");
+  assert.deepEqual(delays, [7, 7]);
+});
+
+test("smoke test throws SECURITY immediately on an unblocked response (1 attempt, 0 retries)", async () => {
+  const api = fetcher(); const delays = [];
+  for (const status of [200, 404, 500]) {
+    let hostAttempts = 0;
+    const fetchFn = async (url, init) => {
+      const u = String(url);
+      if (u.includes("api.cloudflare.com")) return api(url, init);
+      hostAttempts += 1;
+      return new Response("", { status });
+    };
+    await assert.rejects(
+      run(base(harness(), { apply: true, fetchFn, listDir: () => [], smokeDelayMs: 7, sleep: async (ms) => { delays.push(ms); } })),
+      /SECURITY:/);
+    assert.equal(hostAttempts, 1, `HTTP ${status} must not be retried`);
+  }
+  assert.deepEqual(delays, []);
+});
+
+test("fetchWithTransientRetry: returns the last transient response after exhausting retries", async () => {
+  let calls = 0; const sleeps = [];
+  const res = await fetchWithTransientRetry(async () => { calls += 1; return new Response("", { status: 530 }); }, "https://dashboard.example.com/",
+    {}, { smokeRetries: 2, smokeDelayMs: 3, sleep: async (ms) => { sleeps.push(ms); } });
+  assert.equal(res.status, 530);
+  assert.equal(calls, 3, "first attempt plus two retries");
+  assert.deepEqual(sleeps, [3, 3]);
+});
+
+test("redact strips c.extraSecrets (longest-first, deduped)", () => {
+  const c = { host: HOST, emails: [EMAIL], extraSecrets: ["spike-client-secret-fake", "spike-client-id-fake", "spike-client-secret-fake"] };
+  const out = redact(`id spike-client-id-fake secret spike-client-secret-fake host ${HOST} ${EMAIL}`, c);
+  assert.equal(out, "id *** secret *** host *** ***");
+});
+
+const SPIKE_CLIENT_ID = "spike-client-id-fake-123";
+const SPIKE_CLIENT_SECRET = "spike-client-secret-fake-456";
+
+function spikesHarness({ outputs = { service_token_client_id: { value: SPIKE_CLIENT_ID }, service_token_client_secret: { value: SPIKE_CLIENT_SECRET } }, healthPlan = null } = {}) {
+  const calls = []; const logs = []; const summaries = []; const health = [];
+  const exec = (cmd, args, opts = {}) => {
+    calls.push({ cmd, args: [...args], opts, line: [cmd, ...args].join(" ") });
+    if (cmd === "tofu" && args.includes("output")) return JSON.stringify(outputs);
+    if (cmd === process.execPath) return `spike wrote ${SPIKE_CLIENT_ID} ${SPIKE_CLIENT_SECRET} to https://${STG_HOST} for ${EMAIL}`;
+    return "";
+  };
+  const api = fetcher();
+  let healthCalls = 0;
+  const fetchFn = async (url, init = {}) => {
+    const u = String(url);
+    if (u.includes("api.cloudflare.com")) return api(url, init);
+    health.push({ url: u, init });
+    healthCalls += 1;
+    if (healthPlan) return healthPlan(healthCalls);
+    if (healthCalls === 1) return new Response("", { status: 530 });
+    return new Response(JSON.stringify({ ok: true, schema_version: 1 }), { status: 200, headers: { "content-type": "application/json" } });
+  };
+  return {
+    calls, logs, summaries, health, exec, fetchFn,
+    log: (m) => logs.push(String(m)),
+    report: (md, opts) => summaries.push({ md: String(md), opts }),
+    sleep: async () => {},
+  };
+}
+
+test("runSpikes rejects prd before any exec or fetch", async () => {
+  let ran = 0;
+  await assert.rejects(
+    runSpikes({ env, envName: "prd", exec: () => { ran += 1; return ""; }, fetchFn: async () => { ran += 1; }, log: () => {}, report: () => {} }),
+    (e) => e instanceof DeployError && e.message === "Refusing to run spikes on prd: spikes write synthetic events and are allowed on stg only.");
+  assert.equal(ran, 0);
+});
+
+test("runSpikes on stg: token from tofu output, authenticated health check, S2/S1/S4 in order, fully redacted", async () => {
+  const h = spikesHarness();
+  const r = await runSpikes({ env, envName: "stg", exec: h.exec, fetchFn: h.fetchFn, log: h.log, report: h.report, sleep: h.sleep, smokeDelayMs: 5 });
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.spikes, ["S2", "S1", "S4"]);
+
+  const tofuInit = h.calls.find((c) => c.cmd === "tofu" && c.args.includes("init"));
+  assert.ok(tofuInit.line.includes("-input=false -reconfigure"), tofuInit.line);
+  assert.ok(tofuInit.line.includes(`-backend-config=bucket=${STATE_BUCKET}`), tofuInit.line);
+  assert.ok(tofuInit.line.includes("-backend-config=key=ai-job-search/stg.tfstate"), tofuInit.line);
+  assert.ok(h.calls.some((c) => c.cmd === "tofu" && c.args.includes("output") && c.args.includes("-json")), "reads tofu output -json");
+
+  assert.equal(h.health.length, 2, "530 health response retried once, then 200");
+  assert.equal(h.health[0].url, `https://${STG_HOST}/api/health`);
+  assert.equal(h.health[1].init.headers["CF-Access-Client-Id"], SPIKE_CLIENT_ID);
+  assert.equal(h.health[1].init.headers["CF-Access-Client-Secret"], SPIKE_CLIENT_SECRET);
+
+  const spikeCalls = h.calls.filter((c) => c.cmd === process.execPath);
+  assert.deepEqual(spikeCalls.map((c) => c.args), [
+    ["scripts/spike_verify.mjs", "--url", `https://${STG_HOST}`, "--mode", "s2", "--iterations", "20", "--rows", "50"],
+    ["scripts/spike_verify.mjs", "--url", `https://${STG_HOST}`, "--mode", "s1", "--iterations", "100"],
+    ["scripts/spike_verify.mjs", "--url", `https://${STG_HOST}`, "--mode", "s1", "--iterations", "5", "--single-header"],
+  ]);
+  for (const c of spikeCalls) {
+    assert.equal(c.opts.env.CF_ACCESS_CLIENT_ID, SPIKE_CLIENT_ID);
+    assert.equal(c.opts.env.CF_ACCESS_CLIENT_SECRET, SPIKE_CLIENT_SECRET);
+    assert.equal(c.opts.capture, true);
+    assert.equal(c.opts.captureStderr, true);
+    assert.ok(posix(c.opts.cwd).endsWith("/app"));
+  }
+
+  assert.equal(h.summaries.length, 1);
+  assert.deepEqual(h.summaries[0].opts, { comment: false });
+  assert.match(h.summaries[0].md, /### Staging spikes \(S1 \/ S2 \/ S4\)/);
+  const joined = `${h.logs.join("\n")}\n${h.summaries.map((s) => s.md).join("\n")}\n${JSON.stringify(r)}`;
+  for (const v of [SPIKE_CLIENT_ID, SPIKE_CLIENT_SECRET, STG_HOST, HOST, EMAIL, "acct"]) {
+    assert.ok(!joined.includes(v), `runSpikes leaked ${v}`);
+  }
+});
+
+test("runSpikes: missing service token in tofu output fails clearly and runs no spikes", async () => {
+  const h = spikesHarness({ outputs: {} });
+  await assert.rejects(
+    runSpikes({ env, envName: "stg", exec: h.exec, fetchFn: h.fetchFn, log: h.log, report: h.report, sleep: h.sleep }),
+    /service token/i);
+  assert.ok(!h.calls.some((c) => c.cmd === process.execPath), "no spike child processes ran");
+  assert.equal(h.health.length, 0);
+});
+
+test("workflows: env/spikes inputs, stg guard, hostname-stg masking, spikes and migrate tasks", () => {
+  const wf = readFileSync(new URL("../../.github/workflows/deploy-dashboard.yml", import.meta.url), "utf8");
+  assert.match(wf, /env:\s*\n\s*description: "Target environment \(prd or stg\)\."/);
+  assert.match(wf, /options: \[prd, stg\]/);
+  assert.match(wf, /spikes:\s*\n\s*description: "stg only: run S1\/S2\/S4 verification spikes after apply and D1 migration\."/);
+  assert.ok(wf.includes("github.event_name == 'workflow_dispatch' && inputs.env"), "env passed to the action");
+  assert.ok(wf.includes("inputs.spikes && 'true'"), "spikes passed to the action");
+  assert.ok(wf.includes("hostname-stg: ${{ vars.CLOUDFLARE_HOSTNAME_STG }}"));
+  assert.ok(wf.includes("(github.event_name == 'workflow_dispatch' && inputs.env || 'prd')"), "concurrency groups by env");
+
+  const actionYml = readFileSync(new URL("../../.github/actions/dashboard/action.yml", import.meta.url), "utf8");
+  assert.match(actionYml, /env:\s*\n\s*description: "Target environment: prd or stg\."/);
+  assert.match(actionYml, /hostname-stg:/);
+  assert.ok(actionYml.includes('[ "$SPIKES" = "true" ] && [ "$DEPLOY_ENV" != "stg" ]'), "spikes on non-stg fails fast");
+  assert.ok(actionYml.indexOf("Validate env and spikes inputs") < actionYml.indexOf("Preflight: settings"), "validation runs before any Cloudflare step");
+  assert.ok(actionYml.includes("HOSTNAME_STG_: ${{ inputs.hostname-stg }}") && actionYml.includes('"$HOSTNAME_STG_"'), "stg hostname is masked");
+  assert.ok((actionYml.match(/CLOUDFLARE_HOSTNAME_STG: \$\{\{ inputs\.hostname-stg \}\}/g) || []).length >= 4, "hostname-stg threaded into preflight, plan/apply and spikes steps");
+  assert.ok(actionYml.includes("mise run preflight-names-stg") && actionYml.includes("mise run preflight-token-stg"));
+  assert.ok(actionYml.includes("mise run plan-stg") && actionYml.includes("mise run plan-save-stg") && actionYml.includes("mise run apply-stg --confirm-apply"));
+  assert.ok(actionYml.includes("mise run plan\n") || actionYml.includes("mise run plan;"), "prd plan routing stays");
+  const spikesStep = actionYml.slice(actionYml.indexOf("- name: Run stg spikes (S1/S2/S4)"));
+  assert.match(spikesStep.replace(/\r\n/g, "\n"), /^- name: Run stg spikes \(S1\/S2\/S4\)\n {6}if: inputs\.cloud == 'true' && inputs\.env == 'stg' && inputs\.spikes == 'true'/, "spikes step gated to cloud+stg+spikes");
+  assert.match(spikesStep, /run: mise run spikes-stg/);
+
+  assert.match(miseToml, /\[tasks\.preflight-names-stg\][\s\S]*?--preflight-names --env stg/);
+  assert.match(miseToml, /\[tasks\.preflight-token-stg\][\s\S]*?--preflight-token --env stg/);
+  assert.match(miseToml, /\[tasks\.migrate\][\s\S]*?--migrate"/);
+  assert.match(miseToml, /\[tasks\.migrate-stg\][\s\S]*?--migrate --env stg/);
+  assert.match(miseToml, /\[tasks\.spikes-stg\][\s\S]*?--spikes --env stg/);
 });

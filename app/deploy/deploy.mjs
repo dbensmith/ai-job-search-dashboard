@@ -12,7 +12,9 @@
 //   node deploy/deploy.mjs --preflight         # both, in one process (one `op run` when settings come from 1Password)
 //   node deploy/deploy.mjs --dry-run       # read-only PLAN (pull requests): creates nothing, not even the state bucket
 //   node deploy/deploy.mjs                 # PLAN: ensures the state bucket, then tofu init, validate, plan
-//   node deploy/deploy.mjs --apply         # applies exactly the saved plan, smoke-tests
+//   node deploy/deploy.mjs --apply         # applies exactly the saved plan, runs D1 migrations, smoke-tests
+//   node deploy/deploy.mjs --migrate [--env stg|prd]  # idempotently apply migrations/*.sql to that env's D1 database
+//   node deploy/deploy.mjs --spikes --env stg        # stg only: verify /api/health, then run the S2/S1/S4 spikes
 //
 // Environment (never from the repo):
 //   CLOUDFLARE_API_TOKEN (secret), CLOUDFLARE_HOSTNAME (a hostname on a zone already in the account),
@@ -77,12 +79,14 @@ function resolveEnvName(envNameOrOpts, fallback = "prd") {
 
 /** Parse the CLI flags shared by the entry point and the tests. */
 export function parseArgs(argv) {
-  const args = { apply: false, dryRun: false, recordsCredentials: false, planAndApply: false, envName: "prd" };
+  const args = { apply: false, dryRun: false, recordsCredentials: false, planAndApply: false, migrate: false, spikes: false, envName: "prd" };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--apply") args.apply = true;
     else if (arg === "--dry-run") args.dryRun = true;
     else if (arg === "--plan-and-apply") args.planAndApply = true;
+    else if (arg === "--migrate") args.migrate = true;
+    else if (arg === "--spikes") args.spikes = true;
     else if (arg === "--records-credentials") args.recordsCredentials = true;
     else if (arg === "--env" || arg.startsWith("--env=")) {
       const value = arg === "--env" ? argv[++i] : arg.slice("--env=".length);
@@ -180,6 +184,7 @@ export function redact(text, c) {
     c?.host, c?.hostname, c?.hostStg, c?.hostnameStg, ...(c?.hostnames || []), ...(c?.emails || []),
     c?.zoneName, c?.zoneId, c?.account, c?.accountId, c?.teamName, c?.teamDomain,
     c?.vaultBootstrap, c?.vaultApp,
+    ...(c?.extraSecrets || []), c?.extraSecret, c?.clientId, c?.clientSecret,
     c?.teamName ? `${c.teamName}.cloudflareaccess.com` : "",
   ].filter((v) => typeof v === "string" && v);
   for (const v of [...new Set(values)].sort((a, b) => b.length - a.length)) out = out.split(v).join("***");
@@ -468,7 +473,167 @@ function newest(dir, keep = () => true) {
 }
 const webReady = () => existsSync(join(WEB, "index.html"));
 
-export async function run({ env, fetchFn = fetch, exec = defaultExec, log = console.log, apply = false, dryRun = false, envName = "prd", report = makeReport(env),
+/** Default delay between transient smoke-test retries. */
+export const defaultSleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const TRANSIENT_STATUSES = new Set([525, 526, 530]);
+
+/**
+ * Fetch, retrying only transient TLS / custom-domain propagation failures:
+ * a thrown network/TLS error, or a Cloudflare edge status 525/526/530. Any
+ * other response (including an unblocked 200) is returned immediately, so
+ * callers can fail fast on it. `retries` (alias smokeRetries) is the number
+ * of retries after the first attempt; `delayMs` (alias smokeDelayMs) is the
+ * wait between attempts, via the injectable `sleep`.
+ */
+export async function fetchWithTransientRetry(fetchFn = fetch, url, init = {}, { retries = 6, smokeRetries, delayMs = 10000, smokeDelayMs, sleep = defaultSleep, log } = {}) {
+  const maxRetries = smokeRetries ?? retries ?? 6;
+  const waitMs = smokeDelayMs ?? delayMs ?? 10000;
+  let attempt = 0;
+  for (;;) {
+    try {
+      const res = await fetchFn(url, init);
+      if (!res || !TRANSIENT_STATUSES.has(res.status) || attempt >= maxRetries) return res;
+    } catch (e) {
+      if (attempt >= maxRetries) throw e;
+    }
+    attempt += 1;
+    if (log) log(`Transient TLS/custom-domain error; retrying (${attempt}/${maxRetries})...`);
+    await sleep(waitMs);
+  }
+}
+export const retryTransientFetch = fetchWithTransientRetry;
+export const withTransientRetry = fetchWithTransientRetry;
+
+/**
+ * Idempotently apply every `*.sql` file in `migrationsDir` (sorted
+ * lexicographically, no-op when there are none or the directory is missing)
+ * to the remote D1 database for `envName`. Reuses `context` when called from
+ * `run()` so the zone/account are not looked up twice; otherwise resolves
+ * them via checkEnv + findZone. All wrangler output is captured and logged
+ * only after redaction through the context, so no hostname, account id or
+ * email can leak.
+ */
+export async function migrateD1({ env, envName = "prd", exec = defaultExec, fetchFn = fetch, log = console.log, migrationsDir = join(APP, "migrations"), listDir = readdirSync, context } = {}) {
+  const effectiveEnv = env || process.env;
+  let c = context;
+  if (!c) {
+    c = checkEnv(effectiveEnv, envName);
+    c.vaultBootstrap = effectiveEnv.OP_VAULT_BOOTSTRAP || c.vaultBootstrap || "";
+    c.vaultApp = effectiveEnv.OP_VAULT_APP || c.vaultApp || "";
+    const api = makeApi(effectiveEnv, fetchFn);
+    let zone;
+    try { zone = await findZone(api, c.host); } catch (e) { const err = new DeployError(redact(String(e?.message || e), c)); if (typeof e?.status === "number") err.status = e.status; throw err; }
+    c.zoneName = zone.name || ""; c.zoneId = zone.id || ""; c.accountId = zone.account || "";
+    if (c.account && zone.account && c.account !== zone.account) throw new DeployError(redact(`CLOUDFLARE_ACCOUNT_ID does not own the zone ${zone.name}. Remove the variable to use the zone's account.`, c));
+    c.account = c.account || zone.account;
+    if (!c.account) throw new DeployError(redact("Could not read the account id from the zone. Set CLOUDFLARE_ACCOUNT_ID.", c));
+  } else {
+    if (!c.account && c.accountId) c.account = c.accountId;
+    if (!c.account) throw new DeployError("migrateD1 context has no Cloudflare account id.");
+  }
+  let entries;
+  try {
+    entries = listDir(migrationsDir);
+  } catch {
+    log(redact(`ok: no D1 migrations to apply for ${envName} (migrations directory missing)`, c));
+    return { envName, files: [], applied: [] };
+  }
+  const files = (Array.isArray(entries) ? entries : [])
+    .map((e) => (typeof e === "string" ? e : e?.name))
+    .filter((name) => typeof name === "string" && name.endsWith(".sql"))
+    .sort();
+  if (!files.length) {
+    log(redact(`ok: no D1 migrations to apply for ${envName}`, c));
+    return { envName, files: [], applied: [] };
+  }
+  for (const file of files) {
+    execLogged(exec, log, "npx", ["wrangler", "d1", "execute", `job-search-data-${envName}`, "--remote", "--yes", "--file", `migrations/${file}`],
+      { cwd: APP, env: { ...effectiveEnv, CLOUDFLARE_ACCOUNT_ID: c.account, WRANGLER_SEND_METRICS: "false" }, capture: true, captureStderr: true }, c);
+    log(redact(`ok: D1 migration ${file} applied to job-search-data-${envName}`, c));
+  }
+  return { envName, files, applied: files };
+}
+
+/**
+ * Staging-only verification spikes (S1/S2/S4). Reads the Access service
+ * token from the stg OpenTofu outputs (captured, never logged), verifies the
+ * authenticated /api/health endpoint, then runs scripts/spike_verify.mjs
+ * S2, S1 and S4 (in that order) against stg. Both token values are added to
+ * `c.extraSecrets` so `redact()` strips them (and the hostnames/emails) from
+ * every log line, error and summary. Refuses to run anywhere but stg.
+ */
+export async function runSpikes({ env, envName = "stg", exec = defaultExec, fetchFn = fetch, log = console.log, report = makeReport(env), sleep = defaultSleep, smokeRetries = 6, smokeDelayMs = 10000 } = {}) {
+  if (envName !== "stg") throw new DeployError("Refusing to run spikes on prd: spikes write synthetic events and are allowed on stg only.");
+  const effectiveEnv = env || process.env;
+  const reportFn = effectiveEnv !== env ? makeReport(effectiveEnv) : report;
+  const c = checkEnv(effectiveEnv, "stg");
+  c.vaultBootstrap = effectiveEnv.OP_VAULT_BOOTSTRAP || c.vaultBootstrap || "";
+  c.vaultApp = effectiveEnv.OP_VAULT_APP || c.vaultApp || "";
+  const api = makeApi(effectiveEnv, fetchFn);
+  let zone;
+  try { zone = await findZone(api, c.host); } catch (e) { const err = new DeployError(redact(String(e?.message || e), c)); if (typeof e?.status === "number") err.status = e.status; throw err; }
+  c.zoneName = zone.name || ""; c.zoneId = zone.id || ""; c.accountId = zone.account || "";
+  if (c.account && zone.account && c.account !== zone.account) throw new DeployError(redact(`CLOUDFLARE_ACCOUNT_ID does not own the zone ${zone.name}. Remove the variable to use the zone's account.`, c));
+  const account = c.account || zone.account;
+  c.account = account;
+  if (!account) throw new DeployError(redact("Could not read the account id from the zone. Set CLOUDFLARE_ACCOUNT_ID.", c));
+  const creds = await r2Credentials(api, effectiveEnv, account);
+  const tfEnv = { ...effectiveEnv, ...creds, CLOUDFLARE_ACCOUNT_ID: account, AWS_ENDPOINT_URL_S3: `https://${account}.r2.cloudflarestorage.com`, AWS_REGION: "auto", TF_IN_AUTOMATION: "1" };
+  execLogged(exec, log, "tofu", [`-chdir=${INFRA}`, "init", "-input=false", "-reconfigure", `-backend-config=bucket=${STATE_BUCKET}`, ...backendConfigArgs("stg")], { env: tfEnv, capture: true, captureStderr: true }, c);
+  const outputsText = execText(exec, "tofu", [`-chdir=${INFRA}`, "output", "-json"], { env: tfEnv, capture: true, captureStderr: true }, c);
+  let outputs = {};
+  try { outputs = JSON.parse(outputsText || "{}"); } catch { throw new DeployError(redact("Could not read the service token from the OpenTofu outputs (unparseable output). Run apply for stg first.", c)); }
+  const clientId = outputs.service_token_client_id?.value;
+  const clientSecret = outputs.service_token_client_secret?.value;
+  if (!clientId || !clientSecret) throw new DeployError(redact("No service token in the stg OpenTofu outputs (service_token_client_id / service_token_client_secret missing). Run apply for stg first.", c));
+  c.extraSecrets = [clientId, clientSecret].filter((v) => typeof v === "string" && v);
+  c.clientId = clientId;
+  c.clientSecret = clientSecret;
+
+  // Authenticated health check, with the same transient TLS retry as the smoke test.
+  let health;
+  try {
+    health = await fetchWithTransientRetry(fetchFn, `https://${c.host}/api/health`,
+      { headers: { "CF-Access-Client-Id": clientId, "CF-Access-Client-Secret": clientSecret } },
+      { retries: smokeRetries, delayMs: smokeDelayMs, sleep, log: (m) => log(redact(m, c)) });
+  } catch (e) {
+    throw new DeployError(redact(`Authenticated /api/health check failed: ${String(e?.message || e)}`, c));
+  }
+  let healthBody = {};
+  try { healthBody = await health.json(); } catch { healthBody = {}; }
+  const schemaVersion = Number(healthBody?.schema_version);
+  if (!health || health.status !== 200 || healthBody?.ok !== true || !(schemaVersion >= 1)) {
+    throw new DeployError(redact(`Authenticated /api/health check failed: HTTP ${health?.status ?? "(none)"} (expected 200 with ok=true and schema_version >= 1).`, c));
+  }
+  log(redact(`ok: authenticated /api/health returned 200 (schema_version ${schemaVersion})`, c));
+
+  const baseUrl = `https://${c.host}`;
+  const spikeRuns = [
+    { name: "S2", args: ["scripts/spike_verify.mjs", "--url", baseUrl, "--mode", "s2", "--iterations", "20", "--rows", "50"] },
+    { name: "S1", args: ["scripts/spike_verify.mjs", "--url", baseUrl, "--mode", "s1", "--iterations", "100"] },
+    { name: "S4", args: ["scripts/spike_verify.mjs", "--url", baseUrl, "--mode", "s1", "--iterations", "5", "--single-header"] },
+  ];
+  const results = [];
+  for (const { name, args } of spikeRuns) {
+    const stdout = execLogged(exec, log, process.execPath, args,
+      { cwd: APP, env: { ...effectiveEnv, CF_ACCESS_CLIENT_ID: clientId, CF_ACCESS_CLIENT_SECRET: clientSecret }, capture: true, captureStderr: true }, c);
+    const tail = redact(stdout, c).split("\n").map((l) => l.trim()).filter(Boolean).slice(-2).join(" ");
+    results.push({ name, tail: tail.length > 300 ? `${tail.slice(0, 300)}...` : tail });
+  }
+  const md = [
+    "### Staging spikes (S1 / S2 / S4)",
+    "",
+    `- Authenticated \`/api/health\`: ok (schema_version ${schemaVersion})`,
+    ...results.map((r) => `- ${r.name}: passed${r.tail ? ` — ${r.tail}` : ""}`),
+    "",
+    "Spikes write synthetic events and are allowed on stg only.",
+  ].join("\n");
+  reportFn(redact(md, c), { comment: false });
+  return { ok: true, envName: "stg", spikes: results.map((r) => r.name), results };
+}
+
+export async function run({ env, fetchFn = fetch, exec = defaultExec, log = console.log, apply = false, dryRun = false, envName = "prd", report = makeReport(env), smokeRetries = 6, smokeDelayMs = 10000, sleep = defaultSleep, migrationsDir = join(APP, "migrations"), listDir = readdirSync,
   readTemplate = () => readFileSync(join(APP, "wrangler.toml"), "utf8"), writeFile = writeFileSync, removeFile = (p) => rmSync(p, { force: true }),
   webReady: isWebReady = webReady,
   planFresh = () => {
@@ -574,9 +739,20 @@ export async function run({ env, fetchFn = fetch, exec = defaultExec, log = cons
   if (destroys.length && env.TOFU_ALLOW_DESTROY !== "1") throw new DeployError(redact(`Refusing to apply: the plan would delete or replace ${destroys.join(", ")}. Review it, then run locally with TOFU_ALLOW_DESTROY=1 if that is intended.`, c));
   tofu(["apply", "-input=false", plan]);
 
+  // 3b. Idempotent post-apply D1 migrations (reusing this run's zone/account context), before the smoke test.
+  await migrateD1({ env, envName, exec, fetchFn, log, migrationsDir, listDir, context: c });
+
   // 4. Smoke test: an unauthenticated request must be stopped by Access on both the page and the API, never served.
+  // Transient TLS/custom-domain propagation (thrown errors, 525/526/530) is retried; any real response
+  // (including an unblocked 200) fails immediately below, with no retry.
   for (const path of ["/", "/api/health"]) {
-    const res = await fetchFn(`https://${c.host}${path}`, { redirect: "manual" });
+    let res;
+    try {
+      res = await fetchWithTransientRetry(fetchFn, `https://${c.host}${path}`, { redirect: "manual" },
+        { retries: smokeRetries, delayMs: smokeDelayMs, sleep, log: (m) => log(redact(m, c)) });
+    } catch (e) {
+      throw new DeployError(redact(String(e?.message || e), c));
+    }
     const loc = res.headers.get("location") || "";
     const blocked = (res.status >= 300 && res.status < 400 && loc.includes("cloudflareaccess.com")) || res.status === 401 || res.status === 403;
     if (!blocked) throw new DeployError(redact(`SECURITY: unauthenticated request to https://${c.host}${path} returned ${res.status}. Do not use the dashboard until this is fixed.`, c));
@@ -659,10 +835,12 @@ export function defaultExec(cmd, args, { cwd, env, capture, captureStderr, captu
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const argv = process.argv.slice(2);
   const main = async () => {
-    const { apply, dryRun, recordsCredentials, planAndApply: doPlanAndApply, envName } = parseArgs(argv);
+    const { apply, dryRun, recordsCredentials, planAndApply: doPlanAndApply, migrate, spikes, envName } = parseArgs(argv);
     if (argv.includes("--preflight")) return preflight(process.env, { envName });
     if (argv.includes("--preflight-names")) return preflightNames(process.env, makeReport(process.env), envName);
     if (argv.includes("--preflight-token")) return preflightToken(process.env, { envName });
+    if (spikes) return runSpikes({ env: process.env, envName });
+    if (migrate) return migrateD1({ env: process.env, envName });
     if (recordsCredentials) return storeRecordsCredentials({ env: process.env, envName });
     if (doPlanAndApply) return planAndApply({ env: process.env, envName });
     return run({ env: process.env, apply, dryRun, envName });

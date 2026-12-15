@@ -45,13 +45,22 @@ on:
         type: choice
         options: [plan, apply]
         default: plan
+      env:
+        description: "Target environment (prd or stg)."
+        type: choice
+        options: [prd, stg]
+        default: prd
+      spikes:
+        description: "stg only: run S1/S2/S4 verification spikes after apply and D1 migration."
+        type: boolean
+        default: false
 
 permissions:
   contents: read
   pull-requests: write
 
 concurrency:
-  group: dashboard-${{ github.event_name == 'pull_request' && github.ref || 'deploy' }}
+  group: dashboard-${{ github.event_name == 'pull_request' && github.ref || (github.event_name == 'workflow_dispatch' && inputs.env || 'prd') }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -78,12 +87,15 @@ jobs:
           data-dir: ${{ github.event.repository.private && '.' || '' }}
           cloud: ${{ vars.DASHBOARD_DEPLOY == 'true' && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')) && (github.event_name == 'workflow_dispatch' || vars.OP_VAULT_BOOTSTRAP != '' || secrets.CLOUDFLARE_API_TOKEN != '' || secrets.CLOUDFLARE_HOSTNAME != '' || vars.CLOUDFLARE_HOSTNAME != '' || secrets.CLOUDFLARE_ACCESS_ALLOWED_EMAILS != '' || vars.CLOUDFLARE_ACCESS_ALLOWED_EMAILS != '') }}
           mode: ${{ github.event_name == 'pull_request' && 'dry-run' || github.event_name == 'workflow_dispatch' && inputs.mode || (vars.DEPLOY_AUTO_APPLY == 'true' && 'apply' || 'plan') }}
+          env: ${{ github.event_name == 'workflow_dispatch' && inputs.env || 'prd' }}
+          spikes: ${{ github.event_name == 'workflow_dispatch' && inputs.spikes && 'true' || 'false' }}
           checks: "true"
           op-vault: ${{ vars.OP_VAULT_BOOTSTRAP }}
           op-service-account-token: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
           cloudflare-api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           tf-encryption: ${{ secrets.TF_ENCRYPTION }}
           hostname: ${{ secrets.CLOUDFLARE_HOSTNAME || vars.CLOUDFLARE_HOSTNAME }}
+          hostname-stg: ${{ vars.CLOUDFLARE_HOSTNAME_STG }}
           allowed-emails: ${{ secrets.CLOUDFLARE_ACCESS_ALLOWED_EMAILS || vars.CLOUDFLARE_ACCESS_ALLOWED_EMAILS }}
           account-id: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           access-team-name: ${{ vars.CLOUDFLARE_ACCESS_TEAM_NAME }}
