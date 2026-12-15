@@ -77,15 +77,17 @@ description = "Bootstrap: store the settings as GitHub secrets (env) or in a 1Pa
 dir = "{{config_root}}"
 usage = '''flag "--source <source>" help="env (plain variables; GitHub secrets in CI) or 1password (a 1Password vault)"
 flag "--vault <vault>" help="1Password vault for the deploy secrets (1password only; default ai-job-search-bootstrap, created if missing)"
+flag "--target-vault <vault>" help="Alias for --vault"
 flag "--keep-service-account" help="1password only: do not create a new CI service account (re-runs)"
 flag "--token-item <item>" help="1password only: adopt an existing API Credential item (name or ID) holding the token; it is renamed ai-job-search-cloudflare-deploy-token"
 flag "--hostname <hostname>" help="Dashboard hostname on a Cloudflare zone"
 flag "--emails <emails>" help="Sign-in emails, comma-separated"
 flag "--guest-local <name>" help="Guest alias before the @; opt-in only, nothing added by default"
 flag "--repo <repo>" help="owner/name (default: this clone's repo)"
+flag "--dry-run" help="Print the planned steps without calling op, gh or Cloudflare"
+flag "--bootstrap-only" help="Run only the bootstrap (used by the thin shell wrappers)"
 '''
-run = "bash scripts/setup.sh"
-run_windows = 'powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup.ps1 -BootstrapOnly'
+run = "node deploy/setup.mjs"
 
 # --- read-only against Cloudflare: need the settings (see `settings` below) ---------------------------------------
 # Every task below runs through deploy/with-settings.mjs: plain env, or `op run --env-file 1password.env` when OP_VAULT_BOOTSTRAP is set.
@@ -133,7 +135,7 @@ description = "Plan, then apply that plan to Cloudflare (infrastructure, the Wor
 depends = ["install"]
 usage = '''flag "--confirm-apply" help="Required. Without it nothing is changed."
 '''
-run = "bash scripts/apply.sh"
+run = "node scripts/apply.mjs"
 
 [tasks.records-credentials]
 description = "After apply: store the records API consumer credentials (Access service token, hostname, dates) as the API Credential item ai-job-search-records in the 1Password vault OP_VAULT_APP (default ai-job-search, created if missing)"
@@ -150,4 +152,4 @@ description = "Plan, then apply that plan to the stg environment. Refuses withou
 depends = ["install"]
 usage = '''flag "--confirm-apply" help="Required. Without it nothing is changed."
 '''
-run = "bash scripts/apply-stg.sh"
+run = "node scripts/apply.mjs --env stg"
