@@ -132,6 +132,36 @@ function Assert-NativeOk([string] $What) {
     if ($LASTEXITCODE -ne 0) { throw "$What failed with exit code $LASTEXITCODE" }
 }
 
+function Get-CurrentShellExe {
+    # The child must be the same shell variety as the parent: pwsh 7's $PSHOME
+    # has no powershell.exe, and falling back to PATH silently picks 5.1.
+    $exe = (Get-Process -Id $PID).Path
+    if ($exe -and (Test-Path $exe)) { return $exe }
+    $pwsh = Join-Path $PSHOME 'pwsh.exe'
+    if (Test-Path $pwsh) { return $pwsh }
+    return 'powershell'
+}
+
+function Invoke-NativeStdin([string] $FileName, [string[]] $ArgList, [string] $InputText) {
+    # Feed stdin from a BOM-free UTF-8 temp file. Piping a string to a native
+    # command in Windows PowerShell 5.1 prepends a BOM, which op rejects as
+    # invalid JSON on line 1 (and which would corrupt gh secret values).
+    $inFile = Join-Path $env:TEMP ("op-stdin-" + [guid]::NewGuid().ToString('N') + ".txt")
+    $outFile = Join-Path $env:TEMP ("op-stdout-" + [guid]::NewGuid().ToString('N') + ".txt")
+    $errFile = Join-Path $env:TEMP ("op-stderr-" + [guid]::NewGuid().ToString('N') + ".txt")
+    try {
+        [IO.File]::WriteAllText($inFile, $InputText, (New-Object Text.UTF8Encoding($false)))
+        $proc = Start-Process -FilePath $FileName -ArgumentList $ArgList -RedirectStandardInput $inFile -RedirectStandardOutput $outFile -RedirectStandardError $errFile -NoNewWindow -Wait -PassThru
+        $global:LASTEXITCODE = $proc.ExitCode
+        $stdout = ''
+        if (Test-Path $outFile) { $stdout = [IO.File]::ReadAllText($outFile) }
+        return $stdout
+    }
+    finally {
+        Remove-Item $inFile, $outFile, $errFile -ErrorAction SilentlyContinue
+    }
+}
+
 function Get-ExistingValues([string] $VaultName) {
     # One secret-revealing query for the whole bootstrap: a single
     # `op run --env-file` resolving the token, settings and state-key
@@ -155,8 +185,7 @@ function Get-ExistingValues([string] $VaultName) {
             '$o = [ordered]@{ token = $env:BOOTSTRAP_TOKEN; hostname = $env:BOOTSTRAP_HOSTNAME; emails = $env:BOOTSTRAP_EMAILS; tfe = $env:BOOTSTRAP_TFE }',
             '$o | ConvertTo-Json -Compress'
         )
-        $psExe = Join-Path $PSHOME 'powershell.exe'
-        if (-not (Test-Path $psExe)) { $psExe = 'powershell' }
+        $psExe = Get-CurrentShellExe
         $out = op run --env-file $tmpEnv -- $psExe -NoProfile -ExecutionPolicy Bypass -File $tmpChild 2>$null
         if ($LASTEXITCODE -ne 0 -or -not $out) { return $result }
         $parsed = ([string] $out | ConvertFrom-Json)
@@ -229,7 +258,7 @@ function New-Json([hashtable] $Body) {
 
 function Invoke-OpCreate([string] $VaultName, [string] $Json) {
     Invoke-Step "op item create in vault $VaultName" {
-        $Json | op item create --vault $VaultName - *> $null
+        Invoke-NativeStdin 'op' @('item', 'create', '--vault', $VaultName, '-') $Json | Out-Null
         Assert-NativeOk 'op item create'
     }
 }
@@ -291,8 +320,7 @@ if (-not $BootstrapOnly) {
 
     Invoke-Step $bootLabel {
         if ($useOpRun) {
-            $psExe = Join-Path $PSHOME 'powershell.exe'
-            if (-not (Test-Path $psExe)) { $psExe = 'powershell' }
+            $psExe = Get-CurrentShellExe
             Push-Location $appRoot
             try {
                 op run --env-file .env -- $psExe -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath @bootArgs
@@ -533,7 +561,7 @@ if ($source -eq '1password') {
             $saToken = op service-account create $saName --vault "${vault}:read_items,write_items" --raw 2>$null
             Assert-NativeOk 'op service-account create'
             $saToken = ([string] $saToken).Trim()
-            $saToken | gh secret set OP_SERVICE_ACCOUNT_TOKEN -R $repo
+            Invoke-NativeStdin 'gh' @('secret', 'set', 'OP_SERVICE_ACCOUNT_TOKEN', '-R', $repo) $saToken | Out-Null
             Assert-NativeOk 'gh secret set OP_SERVICE_ACCOUNT_TOKEN'
         }
     }
@@ -571,18 +599,18 @@ else {
     if (-not $keepExistingTfe) {
         if (-not $tfe) { $tfe = New-Tfe }
         Invoke-Step 'gh secret set TF_ENCRYPTION + app/.env' {
-            $tfe | gh secret set TF_ENCRYPTION -R $repo
+            Invoke-NativeStdin 'gh' @('secret', 'set', 'TF_ENCRYPTION', '-R', $repo) $tfe | Out-Null
             Assert-NativeOk 'gh secret set TF_ENCRYPTION'
         }
         Set-EnvLocal 'TF_ENCRYPTION' "'$tfe'"
     }
 
     Invoke-Step 'gh secret set CLOUDFLARE_API_TOKEN/CLOUDFLARE_HOSTNAME/CLOUDFLARE_ACCESS_ALLOWED_EMAILS' {
-        $token | gh secret set CLOUDFLARE_API_TOKEN -R $repo
+        Invoke-NativeStdin 'gh' @('secret', 'set', 'CLOUDFLARE_API_TOKEN', '-R', $repo) $token | Out-Null
         Assert-NativeOk 'gh secret set CLOUDFLARE_API_TOKEN'
-        $hostName | gh secret set CLOUDFLARE_HOSTNAME -R $repo
+        Invoke-NativeStdin 'gh' @('secret', 'set', 'CLOUDFLARE_HOSTNAME', '-R', $repo) $hostName | Out-Null
         Assert-NativeOk 'gh secret set CLOUDFLARE_HOSTNAME'
-        $allowedEmails | gh secret set CLOUDFLARE_ACCESS_ALLOWED_EMAILS -R $repo
+        Invoke-NativeStdin 'gh' @('secret', 'set', 'CLOUDFLARE_ACCESS_ALLOWED_EMAILS', '-R', $repo) $allowedEmails | Out-Null
         Assert-NativeOk 'gh secret set CLOUDFLARE_ACCESS_ALLOWED_EMAILS'
     }
 
