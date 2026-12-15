@@ -44,11 +44,13 @@ variable "env" {
 }
 
 variable "account_id" {
-  type = string
+  type      = string
+  sensitive = true
 }
 
 variable "hostname" {
   type        = string
+  sensitive   = true
   description = "Public hostname of the app, for example dashboard.example.com"
 }
 
@@ -59,23 +61,27 @@ variable "manage_org" {
 }
 
 variable "team_name" {
-  type    = string
-  default = ""
+  type      = string
+  default   = ""
+  sensitive = true
 }
 
 variable "team_domain" {
   type        = string
   default     = ""
+  sensitive   = true
   description = "Existing team domain when this configuration does not manage the organization"
 }
 
 variable "allowed_emails" {
   type        = list(string)
+  sensitive   = true
   description = "People Access lets through"
 }
 
 variable "zone_id" {
   type        = string
+  sensitive   = true
   description = "Zone that holds the hostname (deploy.mjs finds it)"
 }
 
@@ -235,7 +241,7 @@ resource "cloudflare_workers_script" "dashboard" {
   account_id         = var.account_id
   script_name        = local.script_name
   main_module        = "entry.js"
-  content            = fileexists("${path.module}/${var.worker_bundle}") ? file("${path.module}/${var.worker_bundle}") : "export default { fetch: () => new Response('Not bundled', { status: 503 }) };"
+  content            = sensitive(fileexists("${path.module}/${var.worker_bundle}") ? file("${path.module}/${var.worker_bundle}") : "export default { fetch: () => new Response('Not bundled', { status: 503 }) };")
   compatibility_date = var.compatibility_date
 
   assets = {
@@ -303,7 +309,8 @@ resource "cloudflare_workers_custom_domain" "dashboard" {
 }
 
 output "team_domain" {
-  value = local.team_domain
+  value     = local.team_domain
+  sensitive = true
 }
 
 output "access_aud" {
@@ -331,7 +338,8 @@ output "backup_workflow_name" {
 }
 
 output "service_token_client_id" {
-  value = cloudflare_zero_trust_access_service_token.records.client_id
+  value     = cloudflare_zero_trust_access_service_token.records.client_id
+  sensitive = true
 }
 
 output "service_token_client_secret" {

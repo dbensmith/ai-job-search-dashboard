@@ -162,7 +162,8 @@ export function checkEnv(env, envNameOrOpts) {
   const prdHost = (env.CLOUDFLARE_HOSTNAME || "").toLowerCase();
   const stgHost = envName === "stg" ? host : (env.CLOUDFLARE_HOSTNAME_STG ? env.CLOUDFLARE_HOSTNAME_STG.toLowerCase() : stgHostname(prdHost));
   const hostnames = [...new Set([prdHost, stgHost].filter(Boolean))];
-  return { account: env.CLOUDFLARE_ACCOUNT_ID || "", host, hostname: host, hostnames, hostnameStg: stgHost, hostStg: stgHost, emails, teamName: (env.CLOUDFLARE_ACCESS_TEAM_NAME || "").toLowerCase() };
+  return { account: env.CLOUDFLARE_ACCOUNT_ID || "", host, hostname: host, hostnames, hostnameStg: stgHost, hostStg: stgHost, emails, teamName: (env.CLOUDFLARE_ACCESS_TEAM_NAME || "").toLowerCase(),
+    zoneName: "", zoneId: "", teamDomain: "", vaultBootstrap: env.OP_VAULT_BOOTSTRAP || "", vaultApp: env.OP_VAULT_APP || "" };
 }
 
 // Reports go to the job summary and, for pull requests, a comment file the workflow posts. Nothing personal is written:
@@ -174,8 +175,13 @@ function makeReport(env, writeFile = writeFileSync) {
   };
 }
 export function redact(text, c) {
-  let out = text;
-  const values = [c?.host, c?.hostname, c?.hostStg, c?.hostnameStg, ...(c?.hostnames || []), ...(c?.emails || [])].filter(Boolean);
+  let out = String(text ?? "");
+  const values = [
+    c?.host, c?.hostname, c?.hostStg, c?.hostnameStg, ...(c?.hostnames || []), ...(c?.emails || []),
+    c?.zoneName, c?.zoneId, c?.account, c?.accountId, c?.teamName, c?.teamDomain,
+    c?.vaultBootstrap, c?.vaultApp,
+    c?.teamName ? `${c.teamName}.cloudflareaccess.com` : "",
+  ].filter((v) => typeof v === "string" && v);
   for (const v of [...new Set(values)].sort((a, b) => b.length - a.length)) out = out.split(v).join("***");
   return out;
 }
@@ -189,19 +195,26 @@ export function preflightNames(env, report = makeReport(env), envNameOrOpts) {
   const problems = envProblems(env, envName);
   if (env.PF_CONFIG_ERROR) problems.unshift({ name: "OP_VAULT_BOOTSTRAP", kind: "conflict", fix: env.PF_CONFIG_ERROR });
   const op = secretsMode(env) === "onepassword" && !env.PF_CONFIG_ERROR;
-  const mode = op ? `1Password (OP_VAULT_BOOTSTRAP=${env.OP_VAULT_BOOTSTRAP}, read by op run from app/1password.env)` : "environment variables, GitHub secrets in CI (OP_VAULT_BOOTSTRAP not set)";
+  // Never embed the vault name itself in the summary/comment: name the variable, not its value.
+  const mode = op ? "1Password (OP_VAULT_BOOTSTRAP, read by op run from app/1password.env)" : "environment variables, GitHub secrets in CI (OP_VAULT_BOOTSTRAP not set)";
+  const c = { host: (env.CLOUDFLARE_HOSTNAME || "").toLowerCase(), hostname: (env.CLOUDFLARE_HOSTNAME || "").toLowerCase(),
+    hostStg: (env.CLOUDFLARE_HOSTNAME_STG || "").toLowerCase(), hostnameStg: (env.CLOUDFLARE_HOSTNAME_STG || "").toLowerCase(),
+    hostnames: [(env.CLOUDFLARE_HOSTNAME || "").toLowerCase(), (env.CLOUDFLARE_HOSTNAME_STG || "").toLowerCase()].filter(Boolean),
+    emails: (env.CLOUDFLARE_ACCESS_ALLOWED_EMAILS || "").split(",").map((s) => s.trim()).filter(Boolean),
+    account: env.CLOUDFLARE_ACCOUNT_ID || "", teamName: (env.CLOUDFLARE_ACCESS_TEAM_NAME || "").toLowerCase(),
+    vaultBootstrap: env.OP_VAULT_BOOTSTRAP || "", vaultApp: env.OP_VAULT_APP || "" };
   const rows = SETTINGS.map(({ name, kind }) => `| \`${name}\` | ${op ? "1Password item" : kind} | ${problems.some((p) => p.name === name) ? "❌ missing or invalid" : "✅ set"} |`);
   if (env.CLOUDFLARE_HOSTNAME_STG) rows.push(`| \`CLOUDFLARE_HOSTNAME_STG\` | ${op ? "1Password item" : "variable"} | ${problems.some((p) => p.name === "CLOUDFLARE_HOSTNAME_STG") ? "❌ missing or invalid" : "✅ set"} |`);
   const head = `Settings source: **${mode}**.\n\n`;
   if (!problems.length) {
-    report(`### Preflight: settings\n\n${head}| Name | Where | Status |\n| --- | --- | --- |\n${rows.join("\n")}`, { comment: false });
+    report(redact(`### Preflight: settings\n\n${head}| Name | Where | Status |\n| --- | --- | --- |\n${rows.join("\n")}`, c), { comment: false });
     return;
   }
   const where = (p) => (["environment", "conflict"].includes(p.kind) ? "" : ` [Set it here](${settingsUrl(env, p.kind)}).`);
-  const fixes = problems.map((p) => `- **\`${p.name}\`** (${p.kind}): ${p.fix}${where(p)}`);
+  const fixes = problems.map((p) => redact(`- **\`${p.name}\`** (${p.kind}): ${p.fix}${where(p)}`, c));
   const md = `### ❌ Dashboard deploy is not configured\n\nThis run stopped before touching Cloudflare. ${head}Fix these, then re-run the workflow:\n\n${fixes.join("\n")}\n\n| Name | Where | Status |\n| --- | --- | --- |\n${rows.join("\n")}\n\nFull steps: app/DEPLOY.md.`;
-  report(md);
-  for (const p of problems) console.log(`::error title=${p.kind === "conflict" ? "Two settings sources" : `Missing ${p.kind}`} ${p.name}::${p.fix}${["environment", "conflict"].includes(p.kind) ? "" : ` Set it at ${settingsUrl(env, p.kind)}`}`);
+  report(redact(md, c));
+  for (const p of problems) console.log(redact(`::error title=${p.kind === "conflict" ? "Two settings sources" : `Missing ${p.kind}`} ${p.name}::${p.fix}${["environment", "conflict"].includes(p.kind) ? "" : ` Set it at ${settingsUrl(env, p.kind)}`}`, c));
   throw new DeployError(`Not configured: ${problems.map((p) => p.name).join(", ")}`);
 }
 
@@ -222,11 +235,19 @@ export async function preflightToken(env, { fetchFn = fetch, report = makeReport
   const host = hostFor(env, envName);
   const prdHost = (env.CLOUDFLARE_HOSTNAME || "").toLowerCase();
   const stgHost = envName === "stg" ? host : (env.CLOUDFLARE_HOSTNAME_STG ? env.CLOUDFLARE_HOSTNAME_STG.toLowerCase() : stgHostname(prdHost));
-  const c = { host, hostname: host, hostStg: stgHost, hostnameStg: stgHost, hostnames: [...new Set([prdHost, stgHost].filter(Boolean))], emails: [] };
+  const c = { host, hostname: host, hostStg: stgHost, hostnameStg: stgHost, hostnames: [...new Set([prdHost, stgHost].filter(Boolean))],
+    emails: (env.CLOUDFLARE_ACCESS_ALLOWED_EMAILS || "").split(",").map((s) => s.trim()).filter(Boolean),
+    zoneName: "", zoneId: "", account: env.CLOUDFLARE_ACCOUNT_ID || "",
+    teamName: (env.CLOUDFLARE_ACCESS_TEAM_NAME || "").toLowerCase(), teamDomain: "",
+    vaultBootstrap: env.OP_VAULT_BOOTSTRAP || "", vaultApp: env.OP_VAULT_APP || "" };
   const problems = []; const warnings = []; const oks = [];
   const fail = (m) => problems.push(m);
   let zone = null;
   try { zone = await findZone(api, c.host); oks.push(`Zone found for the hostname (token has Zone: Read)`); } catch (e) { fail(`${e.message}`); }
+  if (zone) {
+    c.zoneName = zone.name || ""; c.zoneId = zone.id || ""; c.accountId = zone.account || ""; c.account = c.account || zone.account || "";
+    if (!c.teamName && zone.name) c.teamName = zone.name.split(".")[0].replace(/[^a-z0-9-]/g, "").slice(0, 32);
+  }
   let verified = false;
   try { verified = (await api("/user/tokens/verify")).status === "active"; } catch { /* account-owned tokens verify under the account */ }
   const account = env.CLOUDFLARE_ACCOUNT_ID || zone?.account || "";
@@ -237,7 +258,7 @@ export async function preflightToken(env, { fetchFn = fetch, report = makeReport
     for (const [what, path] of PROBES) {
       try { await api(path(account, zone.id)); oks.push(what.split(".")[0]); } catch (e) { fail(`Token cannot use ${what}. Cloudflare said: ${e.message}`); }
     }
-    try { await api(`/accounts/${account}/access/organizations`); oks.push("Zero Trust team exists (it will be reused)"); } catch (e) {
+    try { const orgRes = await api(`/accounts/${account}/access/organizations`); c.teamDomain = orgRes?.auth_domain || c.teamDomain; oks.push("Zero Trust team exists (it will be reused)"); } catch (e) {
       if (e.status === 404) oks.push("No Zero Trust team yet (OpenTofu will create one)");
       else fail(`Token cannot read the Zero Trust organization (needs Access: Organizations, Identity Providers, and Groups: Edit; Zero Trust may also need enabling). Cloudflare said: ${e.message}`);
     }
@@ -247,13 +268,16 @@ export async function preflightToken(env, { fetchFn = fetch, report = makeReport
       else if ((await api(`/zones/${zone.id}/dns_records?name=${encodeURIComponent(c.host)}`))?.length) warnings.push(`A DNS record already exists for the hostname and no Worker owns it. Attaching the Worker will fail until you delete that record in the Cloudflare DNS page, or choose another hostname.`);
     } catch { /* already reported by the probes above */ }
   }
+  for (let i = 0; i < problems.length; i++) problems[i] = redact(String(problems[i]), c);
+  for (let i = 0; i < warnings.length; i++) warnings[i] = redact(String(warnings[i]), c);
+  for (let i = 0; i < oks.length; i++) oks[i] = redact(String(oks[i]), c);
   const lines = [...problems.map((m) => `- ❌ ${m}`), ...warnings.map((m) => `- ⚠️ ${m}`), ...oks.map((m) => `- ✅ ${m}`)];
   if (problems.length) {
-    report(`### ❌ Cloudflare token check failed\n\nThis run stopped before changing anything. Edit the token at https://dash.cloudflare.com/profile/api-tokens (add the permissions listed, keep the same secret value), then re-run.\n\n${lines.join("\n")}`);
-    for (const m of problems) console.log(`::error title=Cloudflare token::${m.replace(/\n/g, " ")}`);
-    throw new DeployError(`Token check failed (${problems.length} problem${problems.length > 1 ? "s" : ""})`);
+    report(redact(`### ❌ Cloudflare token check failed\n\nThis run stopped before changing anything. Edit the token at https://dash.cloudflare.com/profile/api-tokens (add the permissions listed, keep the same secret value), then re-run.\n\n${lines.join("\n")}`, c));
+    for (const m of problems) console.log(redact(`::error title=Cloudflare token::${m.replace(/\n/g, " ")}`, c));
+    throw new DeployError(redact(`Token check failed (${problems.length} problem${problems.length > 1 ? "s" : ""})`, c));
   }
-  report(`### Preflight: Cloudflare token\n\n${lines.join("\n")}`, { comment: false });
+  report(redact(`### Preflight: Cloudflare token\n\n${lines.join("\n")}`, c), { comment: false });
   return { warnings };
 }
 
@@ -308,6 +332,62 @@ function execResultStatus(result) {
     if (typeof result.exitCode === "number") return result.exitCode;
   }
   return undefined;
+}
+
+/** Normalize an exec result to {stdout, stderr, status}; accepts a plain string (the classic mock), null, or a result object. */
+export function normalizeExecResult(result) {
+  if (result == null) return { stdout: "", stderr: "", status: 0 };
+  if (typeof result === "string") return { stdout: result, stderr: "", status: 0 };
+  if (Array.isArray(result)) return { stdout: JSON.stringify(result), stderr: "", status: 0 };
+  if (typeof result === "object") {
+    const stdout = typeof result.stdout === "string" ? result.stdout : typeof result.output === "string" ? result.output : "";
+    const stderr = typeof result.stderr === "string" ? result.stderr : "";
+    const status = execResultStatus(result) ?? 0;
+    return { stdout, stderr, status };
+  }
+  return { stdout: String(result), stderr: "", status: 0 };
+}
+
+/** Run a command captured (never inherited) and redact any failure through `c` before throwing. Returns the normalized result. */
+export function execCaptured(execFn, cmd, args, opts = {}, c = null) {
+  let result;
+  try {
+    result = execFn(cmd, args, { ...opts, capture: true, captureStderr: true, captureResult: true });
+  } catch (e) {
+    const stdout = typeof e?.stdout === "string" ? e.stdout : "";
+    const stderr = typeof e?.stderr === "string" ? e.stderr : "";
+    const err = new DeployError(redact(String(e?.message || `${cmd} failed`), c));
+    err.stdout = redact(stdout, c);
+    err.stderr = redact(stderr, c);
+    if (typeof e?.status === "number") err.status = e.status;
+    else if (typeof e?.exitCode === "number") err.status = e.exitCode;
+    throw err;
+  }
+  const norm = normalizeExecResult(result);
+  if (norm.status !== 0) {
+    const base = `${cmd} ${args.filter((a) => !a.startsWith("-chdir")).slice(0, 3).join(" ")} failed`;
+    const detail = [norm.stderr, norm.stdout].filter(Boolean).join("\n").trim();
+    const err = new DeployError(redact(detail ? `${base}: ${detail}` : base, c));
+    err.stdout = redact(norm.stdout, c);
+    err.stderr = redact(norm.stderr, c);
+    err.status = norm.status;
+    throw err;
+  }
+  return norm;
+}
+
+/** Captured run whose output is logged only after redaction. Returns stdout (raw, for callers that parse it). */
+export function execLogged(execFn, logFn, cmd, args, opts = {}, c = null) {
+  const r = execCaptured(execFn, cmd, args, opts, c);
+  for (const chunk of [r.stdout, r.stderr]) {
+    if (chunk && chunk.trim()) logFn(redact(chunk, c).replace(/\s+$/, ""));
+  }
+  return r.stdout;
+}
+
+/** Captured run returning raw stdout; the caller redacts before logging or reporting it. */
+export function execText(execFn, cmd, args, opts = {}, c = null) {
+  return execCaptured(execFn, cmd, args, opts, c).stdout;
 }
 
 /**
@@ -396,35 +476,42 @@ export async function run({ env, fetchFn = fetch, exec = defaultExec, log = cons
     return existsSync(plan) && statSync(plan).mtimeMs >= Math.max(newest(INFRA, (f) => f.endsWith(".tf")), newest(WEB), newest(SRC));
   } }) {
   const c = checkEnv(env, envName);
+  c.vaultBootstrap = env.OP_VAULT_BOOTSTRAP || c.vaultBootstrap || "";
+  c.vaultApp = env.OP_VAULT_APP || c.vaultApp || "";
   const api = makeApi(env, fetchFn);
   const notes = [];
-  const note = (m) => { notes.push(m); log(m); };
+  const note = (m) => { const clean = redact(String(m), c); notes.push(clean); log(clean); };
   const plan = planPath(envName);
   if (!isWebReady()) throw new DeployError("web/index.html is missing. The Worker serves app/web as assets; restore it from the repository.");
 
   // 0. The hostname's zone must exist; it also tells us the account and a default team name, so neither is asked for.
-  const zone = await findZone(api, c.host);
-  if (c.account && zone.account && c.account !== zone.account) throw new DeployError(`CLOUDFLARE_ACCOUNT_ID does not own the zone ${zone.name}. Remove the variable to use the zone's account.`);
+  let zone;
+  try { zone = await findZone(api, c.host); } catch (e) { const err = new DeployError(redact(String(e?.message || e), c)); if (typeof e?.status === "number") err.status = e.status; throw err; }
+  c.zoneName = zone.name || ""; c.zoneId = zone.id || ""; c.accountId = zone.account || "";
+  if (c.account && zone.account && c.account !== zone.account) throw new DeployError(redact(`CLOUDFLARE_ACCOUNT_ID does not own the zone ${zone.name}. Remove the variable to use the zone's account.`, c));
   c.account = c.account || zone.account;
   if (!c.account) throw new DeployError("Could not read the account id from the zone. Set CLOUDFLARE_ACCOUNT_ID.");
   env = { ...env, CLOUDFLARE_ACCOUNT_ID: c.account };
   const defaultTeam = zone.name.split(".")[0].replace(/[^a-z0-9-]/g, "").slice(0, 32);
 
   // 1. Zero Trust organization: use the existing team, or have OpenTofu create one.
-  const org = await api(`/accounts/${c.account}/access/organizations`).catch((e) => (e.status === 404 ? null : Promise.reject(e)));
+  const org = await api(`/accounts/${c.account}/access/organizations`).catch((e) => { if (e.status === 404) return null; const err = new DeployError(redact(String(e?.message || e), c)); err.status = e.status; throw err; });
   const existingDomain = org?.auth_domain || "";
+  c.teamDomain = existingDomain;
 
   // 2. State bucket and the S3 credentials derived from the API token. The bucket is OpenTofu's (infra/bootstrap): when it
   // is missing, the bootstrap stack creates it with local state, then moves that state into the bucket it created.
   const creds = await r2Credentials(api, env, c.account);
   const tfEnv = { ...env, ...creds, AWS_ENDPOINT_URL_S3: `https://${c.account}.r2.cloudflarestorage.com`, AWS_REGION: "auto", TF_IN_AUTOMATION: "1" };
-  const tofu = (args, opts = {}) => exec("tofu", [`-chdir=${INFRA}`, ...args], { env: tfEnv, ...opts });
-  const hasBucket = Boolean(await api(`/accounts/${c.account}/r2/buckets/${STATE_BUCKET}`).catch((e) => (e.status === 404 ? null : Promise.reject(e))));
-  if (hasBucket) log(`ok: state bucket ${STATE_BUCKET} exists`);
+  const tofu = (args, opts = {}) => execLogged(exec, log, "tofu", [`-chdir=${INFRA}`, ...args], { env: tfEnv, ...opts }, c);
+  const tofuText = (args, opts = {}) => execText(exec, "tofu", [`-chdir=${INFRA}`, ...args], { env: tfEnv, ...opts }, c);
+  const tofuCaptured = (args, opts = {}) => execCaptured(exec, "tofu", [`-chdir=${INFRA}`, ...args], { env: tfEnv, ...opts }, c);
+  const hasBucket = Boolean(await api(`/accounts/${c.account}/r2/buckets/${STATE_BUCKET}`).catch((e) => { if (e.status === 404) return null; const err = new DeployError(redact(String(e?.message || e), c)); err.status = e.status; throw err; }));
+  if (hasBucket) log(redact(`ok: state bucket ${STATE_BUCKET} exists`, c));
   else if (dryRun) note(`NOTE: first deploy. The state bucket ${STATE_BUCKET} does not exist yet; this dry run creates nothing and plans against empty state. The deploy creates it.`);
   else {
     note(`${apply ? "DO" : "NOTE"}: creating the OpenTofu state bucket ${STATE_BUCKET} with infra/bootstrap (empty, private, needed before planning)`);
-    const boot = (args) => exec("tofu", [`-chdir=${BOOTSTRAP}`, ...args], { env: { ...tfEnv, TF_VAR_account_id: c.account, TF_VAR_state_bucket: STATE_BUCKET } });
+    const boot = (args) => execLogged(exec, log, "tofu", [`-chdir=${BOOTSTRAP}`, ...args], { env: { ...tfEnv, TF_VAR_account_id: c.account, TF_VAR_state_bucket: STATE_BUCKET } }, c);
     writeFile(BOOT_OVERRIDE, `terraform {\n  backend "local" {\n    path = "${BOOT_LOCAL_STATE.replace(/\\/g, "/")}"\n  }\n}\n`);
     try {
       boot(["init", "-input=false", "-reconfigure"]);
@@ -441,13 +528,14 @@ export async function run({ env, fetchFn = fetch, exec = defaultExec, log = cons
   let stateAddrs = [];
   if (!localState) {
     try {
-      stateAddrs = tofu(["state", "list"], { capture: true, captureStderr: true }).split("\n").map((l) => l.trim());
+      stateAddrs = tofuCaptured(["state", "list"], { capture: true, captureStderr: true }).stdout.split("\n").map((l) => l.trim());
     } catch (e) {
       const text = [e?.stderr, e?.stdout, e?.message].filter(Boolean).join("\n");
       if (/No state file was found/i.test(text)) {
         stateAddrs = [];
+        note("ok: no remote state yet (first deploy)");
       } else {
-        if (e?.stderr) process.stderr.write(e.stderr);
+        if (e?.stderr) process.stderr.write(redact(e.stderr, c));
         throw e;
       }
     }
@@ -458,6 +546,7 @@ export async function run({ env, fetchFn = fetch, exec = defaultExec, log = cons
     c.teamName = defaultTeam;
     if (!inState) note(`NOTE: this account has no Zero Trust team; OpenTofu will create ${c.teamName}.cloudflareaccess.com (set CLOUDFLARE_ACCESS_TEAM_NAME to choose another name)`);
   }
+  if (!c.teamDomain && c.teamName) c.teamDomain = `${c.teamName}.cloudflareaccess.com`;
   const template = readTemplate();
   const vars = { env: envName, account_id: c.account, hostname: c.host, allowed_emails: JSON.stringify(c.emails), manage_org: String(manageOrg), team_name: c.teamName, team_domain: existingDomain,
     zone_id: zone.id, compatibility_date: compatibilityDate(template) };
@@ -469,11 +558,11 @@ export async function run({ env, fetchFn = fetch, exec = defaultExec, log = cons
   if (!apply) {
     // Validates wrangler.toml and the web/ folder the way wrangler would upload them, and writes dist/entry.js for the
     // OpenTofu plan (builds only, deploys nothing).
-    exec("npx", ["wrangler", "deploy", "--dry-run", "--outdir", "dist"], { cwd: APP, env: { ...env, WRANGLER_SEND_METRICS: "false" } });
+    execLogged(exec, log, "npx", ["wrangler", "deploy", "--dry-run", "--outdir", "dist"], { cwd: APP, env: { ...env, WRANGLER_SEND_METRICS: "false" } }, c);
     tofu(["validate"]);
     tofu(["plan", "-input=false", ...(dryRun ? ["-lock=false"] : []), `-out=${plan}`]);
-    const text = redact(tofu(["show", "-no-color", plan], { capture: true }), c);
-    const destroys = planDestroys(tofu(["show", "-json", plan], { capture: true }));
+    const text = redact(tofuText(["show", "-no-color", plan], { capture: true, captureStderr: true }), c);
+    const destroys = planDestroys(tofuText(["show", "-json", plan], { capture: true, captureStderr: true }));
     if (destroys.length) note(`WARNING: this plan would delete or replace: ${destroys.join(", ")}. Auto-apply refuses plans like this.`);
     const mode = dryRun ? "Dry run (nothing is changed)" : "Plan";
     report(`### OpenTofu ${mode}\n\n${notes.map((n) => `- ${redact(n, c)}`).join("\n") || "- No notes."}\n\n<details open><summary>Plan</summary>\n\n\`\`\`\n${text.length > 50000 ? `${text.slice(0, 50000)}\n... truncated, see the job log` : text}\n\`\`\`\n</details>`);
@@ -481,8 +570,8 @@ export async function run({ env, fetchFn = fetch, exec = defaultExec, log = cons
     return { applied: false, notes, destroys };
   }
   if (!planFresh()) throw new DeployError("No current saved plan. Run the plan first (and rerun it after any change to infra/*.tf, web/ or src/), then --apply.");
-  const destroys = planDestroys(tofu(["show", "-json", plan], { capture: true }));
-  if (destroys.length && env.TOFU_ALLOW_DESTROY !== "1") throw new DeployError(`Refusing to apply: the plan would delete or replace ${destroys.join(", ")}. Review it, then run locally with TOFU_ALLOW_DESTROY=1 if that is intended.`);
+  const destroys = planDestroys(tofuText(["show", "-json", plan], { capture: true, captureStderr: true }));
+  if (destroys.length && env.TOFU_ALLOW_DESTROY !== "1") throw new DeployError(redact(`Refusing to apply: the plan would delete or replace ${destroys.join(", ")}. Review it, then run locally with TOFU_ALLOW_DESTROY=1 if that is intended.`, c));
   tofu(["apply", "-input=false", plan]);
 
   // 4. Smoke test: an unauthenticated request must be stopped by Access on both the page and the API, never served.
@@ -490,8 +579,8 @@ export async function run({ env, fetchFn = fetch, exec = defaultExec, log = cons
     const res = await fetchFn(`https://${c.host}${path}`, { redirect: "manual" });
     const loc = res.headers.get("location") || "";
     const blocked = (res.status >= 300 && res.status < 400 && loc.includes("cloudflareaccess.com")) || res.status === 401 || res.status === 403;
-    if (!blocked) throw new DeployError(`SECURITY: unauthenticated request to https://${c.host}${path} returned ${res.status}. Do not use the dashboard until this is fixed.`);
-    log(`ok: unauthenticated request to ${path} is blocked (${res.status})`);
+    if (!blocked) throw new DeployError(redact(`SECURITY: unauthenticated request to https://${c.host}${path} returned ${res.status}. Do not use the dashboard until this is fixed.`, c));
+    log(redact(`ok: unauthenticated request to ${path} is blocked (${res.status})`, c));
   }
   return { applied: true, host: c.host };
 }
@@ -514,14 +603,18 @@ export async function storeRecordsCredentials({ env, fetchFn = fetch, exec = def
   const c = checkEnv(env, envName);
   const vault = env.OP_VAULT_APP || "ai-job-search";
   if (vault === (env.OP_VAULT_BOOTSTRAP || "ai-job-search-bootstrap")) throw new DeployError("OP_VAULT_APP must differ from OP_VAULT_BOOTSTRAP: agents read the app vault and must never see the deploy token.");
+  c.vaultBootstrap = env.OP_VAULT_BOOTSTRAP || ""; c.vaultApp = env.OP_VAULT_APP || "";
   const api = makeApi(env, fetchFn);
-  const zone = await findZone(api, c.host);
+  let zone;
+  try { zone = await findZone(api, c.host); } catch (e) { const err = new DeployError(redact(String(e?.message || e), c)); if (typeof e?.status === "number") err.status = e.status; throw err; }
+  c.zoneName = zone.name || ""; c.zoneId = zone.id || ""; c.accountId = zone.account || "";
   const account = c.account || zone.account;
+  c.account = account;
   const creds = await r2Credentials(api, env, account);
   const tfEnv = { ...env, ...creds, CLOUDFLARE_ACCOUNT_ID: account, AWS_ENDPOINT_URL_S3: `https://${account}.r2.cloudflarestorage.com`, AWS_REGION: "auto", TF_IN_AUTOMATION: "1" };
-  const tofu = (args, opts = {}) => exec("tofu", [`-chdir=${INFRA}`, ...args], { env: tfEnv, ...opts });
+  const tofu = (args, opts = {}) => execLogged(exec, log, "tofu", [`-chdir=${INFRA}`, ...args], { env: tfEnv, ...opts }, c);
   tofu(["init", "-input=false", "-reconfigure", `-backend-config=bucket=${STATE_BUCKET}`, ...backendConfigArgs(envName)]);
-  const outputs = JSON.parse(tofu(["output", "-json"], { capture: true }) || "{}");
+  const outputs = JSON.parse(execText(exec, "tofu", [`-chdir=${INFRA}`, "output", "-json"], { env: tfEnv, capture: true, captureStderr: true }, c) || "{}");
   const clientId = outputs.service_token_client_id?.value, secret = outputs.service_token_client_secret?.value;
   if (!clientId || !secret) throw new DeployError("No service token in the OpenTofu outputs. Run `mise run apply --confirm-apply` first.");
   const tokens = await api(`/accounts/${account}/access/service_tokens?per_page=100`);
@@ -546,14 +639,15 @@ export async function storeRecordsCredentials({ env, fetchFn = fetch, exec = def
   } finally {
     removeFile(tmpTemplate);
   }
-  log(`stored ${itemName} in vault ${vault}${day(st.expires_at) ? ` (service token expires ${day(st.expires_at)})` : ""}. Give agents a read-only service account on that vault only.`);
+  log(redact(`stored ${itemName} in vault ${vault}${day(st.expires_at) ? ` (service token expires ${day(st.expires_at)})` : ""}. Give agents a read-only service account on that vault only.`, c));
   return { vault, item: itemName, expires: day(st.expires_at) };
 }
 
-export function defaultExec(cmd, args, { cwd, env, capture, captureStderr, input, shell } = {}) {
+export function defaultExec(cmd, args, { cwd, env, capture, captureStderr, captureResult, input, shell } = {}) {
   const useShell = shell ?? (process.platform === "win32" && cmd === "npx");
-  const r = spawnSync(cmd, args, { cwd, env, input, shell: useShell, encoding: "utf8", stdio: [input === undefined ? "ignore" : "pipe", capture ? "pipe" : "inherit", captureStderr ? "pipe" : "inherit"] });
+  const r = spawnSync(cmd, args, { cwd, env, input, shell: useShell, encoding: "utf8", stdio: [input === undefined ? "ignore" : "pipe", capture || captureResult ? "pipe" : "inherit", captureStderr || captureResult ? "pipe" : "inherit"] });
   if (r.error?.code === "ENOENT") throw new DeployError(`${cmd} is not installed (see app/DEPLOY.md)`);
+  if (captureResult) return { stdout: r.stdout || "", stderr: r.stderr || "", status: r.status ?? 1 };
   if (r.status !== 0) {
     const err = new DeployError(`${cmd} ${args.filter((a) => !a.startsWith("-chdir")).slice(0, 3).join(" ")} failed`);
     err.stderr = r.stderr || ""; err.stdout = r.stdout || ""; err.status = r.status;
@@ -565,11 +659,6 @@ export function defaultExec(cmd, args, { cwd, env, capture, captureStderr, input
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const argv = process.argv.slice(2);
   const main = async () => {
-    // 1Password mode: the values arrive inside op run, after the workflow's own masking step, and op masks only whole
-    // values. Mask the hostname and each address on its own so none shows up in the log.
-    if (process.env.GITHUB_ACTIONS && process.env.OP_VAULT_BOOTSTRAP) {
-      for (const v of [process.env.CLOUDFLARE_HOSTNAME, process.env.CLOUDFLARE_HOSTNAME_STG, ...(process.env.CLOUDFLARE_ACCESS_ALLOWED_EMAILS || "").split(",")].map((x) => x?.trim()).filter(Boolean)) console.log(`::add-mask::${v}`);
-    }
     const { apply, dryRun, recordsCredentials, planAndApply: doPlanAndApply, envName } = parseArgs(argv);
     if (argv.includes("--preflight")) return preflight(process.env, { envName });
     if (argv.includes("--preflight-names")) return preflightNames(process.env, makeReport(process.env), envName);
@@ -579,7 +668,14 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     return run({ env: process.env, apply, dryRun, envName });
   };
   main().catch((e) => {
-    console.error(e instanceof DeployError ? `error: ${e.message}` : e);
+    // Last boundary before stderr: redact with whatever the environment knows (run()/preflight already redact with the fuller context).
+    const cliC = { host: hostFor(process.env, "prd"), hostname: hostFor(process.env, "prd"), hostStg: hostFor(process.env, "stg"), hostnameStg: hostFor(process.env, "stg"),
+      hostnames: [hostFor(process.env, "prd"), hostFor(process.env, "stg")].filter(Boolean),
+      emails: (process.env.CLOUDFLARE_ACCESS_ALLOWED_EMAILS || "").split(",").map((s) => s.trim()).filter(Boolean),
+      account: process.env.CLOUDFLARE_ACCOUNT_ID || "", teamName: (process.env.CLOUDFLARE_ACCESS_TEAM_NAME || "").toLowerCase(),
+      vaultBootstrap: process.env.OP_VAULT_BOOTSTRAP || "", vaultApp: process.env.OP_VAULT_APP || "" };
+    const message = redact(String(e?.message ?? e), cliC);
+    console.error(e instanceof DeployError ? `error: ${message}` : message);
     process.exit(1);
   });
 }

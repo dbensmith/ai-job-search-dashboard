@@ -55,17 +55,22 @@ function main(argv) {
   for (const name of [".env", ".env.local"]) { const f = join(dir, name); if (existsSync(f)) Object.assign(dotenv, parseDotenv(readFileSync(f, "utf8"))); }
   const hasOp = spawnSync("op", ["--version"], { stdio: "ignore" }).status === 0;
   const r = resolveSettings(process.env, dotenv, { hasOp });
+  // In CI this process runs outside `op run`, so a mask emitted here actually masks the vault name in later output.
+  const vaultName = r.child?.OP_VAULT_BOOTSTRAP || process.env.OP_VAULT_BOOTSTRAP || "";
+  const inCi = Boolean(process.env.GITHUB_ACTIONS);
+  if (inCi && vaultName) console.error(`::add-mask::${vaultName}`);
   // The names preflight still runs on a configuration error, so it can report it (and CI posts that report).
   if (r.error && !((argv.includes("--preflight-names") || argv.includes("--preflight")) && r.child)) { console.error(`error: ${r.error}`); return 1; }
   if (r.error) r.source = "invalid", r.viaOp = false, r.set = NAMES.map((n) => [n, Boolean(r.child[n])]), r.child.PF_CONFIG_ERROR = r.error;
+  const displaySource = inCi && vaultName ? String(r.source || "").split(vaultName).join("***") : r.source;
   if (argv[0] === "--show") {
-    console.log(`Settings source: ${r.source}`);
+    console.log(`Settings source: ${displaySource}`);
     for (const [n, ok] of r.set) console.log(`  ${ok ? "set    " : "MISSING"} ${n}${r.viaOp ? " (resolved by op run at run time)" : ""}`);
     console.log(`  optional: ${OPTIONAL.filter((n) => dotenv[n] || process.env[n]).join(", ") || "none set"}`);
     return 0;
   }
   if (!argv.length) { console.error("usage: with-settings.mjs --show | <command> [args]"); return 2; }
-  console.error(`settings: ${r.source}`);
+  console.error(`settings: ${displaySource}`);
   const [cmd, args] = r.viaOp ? ["op", ["run", ...r.files.flatMap((f) => ["--env-file", join(dir, f)]), "--", ...argv]] : [argv[0], argv.slice(1)];
   const res = spawnSync(cmd, args, { env: r.child, stdio: "inherit" }); // the caller's directory (mise sets it per task)
   if (res.error) { console.error(`error: could not run ${cmd}: ${res.error.code || res.error.message}`); return 1; }
