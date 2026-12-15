@@ -56,7 +56,7 @@ function main(argv) {
   const hasOp = spawnSync("op", ["--version"], { stdio: "ignore" }).status === 0;
   const r = resolveSettings(process.env, dotenv, { hasOp });
   // The names preflight still runs on a configuration error, so it can report it (and CI posts that report).
-  if (r.error && !(argv.includes("--preflight-names") && r.child)) { console.error(`error: ${r.error}`); return 1; }
+  if (r.error && !((argv.includes("--preflight-names") || argv.includes("--preflight")) && r.child)) { console.error(`error: ${r.error}`); return 1; }
   if (r.error) r.source = "invalid", r.viaOp = false, r.set = NAMES.map((n) => [n, Boolean(r.child[n])]), r.child.PF_CONFIG_ERROR = r.error;
   if (argv[0] === "--show") {
     console.log(`Settings source: ${r.source}`);
