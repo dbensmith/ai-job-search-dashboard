@@ -193,12 +193,28 @@ export function buildExistingRefs({ vault, items = [], source, needToken = false
   return refs;
 }
 
+const CONCEALED_PLACEHOLDER = "<concealed by 1Password>";
+
+/** A resolved value, or null when missing or masked by `op` to the concealed placeholder. */
+export function unconcealed(value) {
+  if (!value) return null;
+  const s = String(value);
+  return s.includes(CONCEALED_PLACEHOLDER) ? null : s;
+}
+
 /**
  * Read only the missing values the caller needs, and only from items the
  * vault snapshot proved exist: one batched `op run` (one desktop approval),
  * or none at all when 0 refs are needed. A failed multi-ref batch where the
  * token was requested falls back to a token-only `op run`. The temporary
  * env file is BOM-free UTF-8, mode 0o600, and always deleted.
+ *
+ * `--no-masking` is required here: `op run` otherwise replaces concealed
+ * values printed by the child with "<concealed by 1Password>", which would
+ * be parsed as if it were the token. Stdout is captured straight into
+ * memory and never printed or logged, so unmasking this inner call is safe;
+ * the outer wrappers keep masking. As a second line of defence, any value
+ * that still contains the placeholder is treated as missing.
  */
 export function getExistingValues(opts = {}) {
   const {
@@ -220,7 +236,7 @@ export function getExistingValues(opts = {}) {
     const tmpEnv = join(tmpDir, `op-seed-${randomBytes(8).toString("hex")}.env`);
     try {
       writeFile(tmpEnv, `${someRefs.map((r) => `${r.envName}=${r.ref}`).join("\n")}\n`, { encoding: "utf8", mode: 0o600 });
-      const result = assertOk(exec("op", ["run", "--env-file", tmpEnv, "--", "node", "-e", CHILD_SCRIPT], { capture: true, captureStderr: true }), "op run");
+      const result = assertOk(exec("op", ["run", "--no-masking", "--env-file", tmpEnv, "--", process.execPath, "-e", CHILD_SCRIPT], { capture: true, captureStderr: true }), "op run");
       const text = outText(result).trim();
       if (!text) return null;
       return JSON.parse(text);
@@ -237,10 +253,7 @@ export function getExistingValues(opts = {}) {
     parsed = runRefs([tokenRef]);
   }
   if (!parsed) return empty;
-  const pick = (key, envName) => {
-    const v = parsed[key] ?? parsed[envName];
-    return v ? String(v) : null;
-  };
+  const pick = (key, envName) => unconcealed(parsed[key] ?? parsed[envName]);
   return { token: pick("token", "BOOTSTRAP_TOKEN"), hostname: pick("hostname", "BOOTSTRAP_HOSTNAME"), emails: pick("emails", "BOOTSTRAP_EMAILS"), tfe: pick("tfe", "BOOTSTRAP_TFE") };
 }
 

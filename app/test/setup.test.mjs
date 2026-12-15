@@ -44,7 +44,7 @@ function makeHarness({ snapshot = [], listMode = "ok", values = {}, envFileConte
       const ef = args[args.indexOf("--env-file") + 1];
       const bytes = readFileSync(ef);
       const lines = bytes.toString("utf8").split(/\r?\n/).filter(Boolean);
-      opRunRefs.push({ file: ef, bytes, lines });
+      opRunRefs.push({ file: ef, bytes, lines, args: [...args] });
       const resolved = {};
       for (const line of lines) {
         const [, ref] = line.split("=", 2);
@@ -284,9 +284,43 @@ test("getExistingValues: 0 refs skips op run entirely; env-mode legacy tf_encryp
     assert.match(h.opRunRefs[0].lines.join("\n"), /ai-job-search\/tf_encryption/);
     assert.equal(hasBom(h.opRunRefs[0].bytes), false);
     assert.equal(existsSync(h.opRunRefs[0].file), false, "the temp env file is deleted");
+    // The inner op run must disable masking or concealed fields come back as
+    // the literal "<concealed by 1Password>" placeholder instead of the value.
+    assert.deepEqual(h.opRunRefs[0].args.slice(0, 2), ["run", "--no-masking"]);
+    assert.ok(h.opRunRefs[0].args.includes("--env-file"));
+    assert.equal(h.opRunRefs[0].args[h.opRunRefs[0].args.indexOf("--") + 1], process.execPath);
   } finally { h.cleanup(); }
 });
 const LEGACY_ITEM_NAME = "ai-job-search";
+
+test("getExistingValues: a masked '<concealed by 1Password>' stdout value is treated as missing, never returned", () => {
+  const h = makeHarness();
+  try {
+    const seen = [];
+    const exec = (cmd, args) => {
+      seen.push([cmd, ...args]);
+      // Simulate an `op run` that masked concealed fields on stdout.
+      return JSON.stringify({
+        token: "<concealed by 1Password>",
+        hostname: "dashboard.example.com",
+        emails: "prefix-<concealed by 1Password>-suffix",
+        tfe: "<concealed by 1Password>",
+      });
+    };
+    const out = getExistingValues({
+      vault: "v",
+      items: [{ title: TOKEN_ITEM }, { title: SETTINGS_ITEM }, { title: TFE_ITEM }],
+      exec, source: "env", tmpDir: h.dir,
+      needToken: true, needHostname: true, needEmails: true, needTfe: true,
+    });
+    assert.deepEqual(seen[0].slice(0, 3), ["op", "run", "--no-masking"]);
+    assert.equal(seen[0][seen[0].indexOf("--") + 1], process.execPath);
+    assert.equal(out.token, null, "the masked token placeholder is never passed on as a credential");
+    assert.equal(out.emails, null, "a value merely containing the placeholder is also rejected");
+    assert.equal(out.tfe, null);
+    assert.equal(out.hostname, "dashboard.example.com", "unmasked values still come through");
+  } finally { h.cleanup(); }
+});
 
 test("empty allowed_emails: multi-ref batch fails, token-only retry recovers the token, emails are prompted", async () => {
   const h = makeHarness({

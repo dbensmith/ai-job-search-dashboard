@@ -602,6 +602,7 @@ test("setup.ps1: thin wrapper keeps every parameter and delegates to node deploy
   assert.match(setupPs1, /\$DryRun/);
   assert.match(setupPs1, /node deploy\/setup\.mjs/);
   assert.match(setupPs1, /op run --env-file \.env --/);
+  assert.doesNotMatch(setupPs1, /--no-masking/, "outer wrapper keeps masking; only the inner getExistingValues op run disables it");
   assert.match(setupPs1, /-match 'op:\/\//);
   assert.match(setupPs1, /mise run settings/);
   assert.match(setupPs1, /mise run preflight/);
