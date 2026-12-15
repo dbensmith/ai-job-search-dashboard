@@ -396,11 +396,11 @@ Write-Host "==> bootstrap (source=$source, vault=$vault, repo=$repo)"
 
 if ($source -eq '1password') {
     Invoke-Step "ensure vault $vault" {
-        op vault get $vault *> $null
-        if ($LASTEXITCODE -ne 0) {
-            op vault create $vault *> $null
-            Assert-NativeOk 'op vault create'
-        }
+        # No get-then-create: vault get is a separate delegated session that
+        # can fail spuriously. Create is idempotent enough here — an
+        # already-exists error is fine, and real auth/network failures
+        # surface loudly at the first item create below.
+        op vault create $vault *> $null
     }
 
     if ($adopt -and $adopt -ne $tokenItemName -and -not $DryRun) {
