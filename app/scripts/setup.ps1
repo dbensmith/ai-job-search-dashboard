@@ -227,10 +227,9 @@ if (-not $BootstrapOnly) {
     $target = FirstValue @($TargetVault, $Vault, $env:OP_VAULT_BOOTSTRAP, 'ai-job-search-bootstrap')
     $env:OP_VAULT_BOOTSTRAP = $target
 
-    # PowerShell 5.1 splits commas in arguments passed to native executables
-    # (op.exe here), so on the op-run branch the comma-bearing values travel
-    # by environment (usage_emails / usage_guest_local, read by bootstrap
-    # mode) instead of argv.
+    # Native-argument passing varies by PowerShell version and can mangle
+    # comma-bearing values, so on the op-run branch they travel by environment
+    # (usage_emails / usage_guest_local, read by bootstrap mode) instead of argv.
     $useOpRun = (Test-Path $envFile) -and -not $DryRun
     $bootArgs = @('-BootstrapOnly', '-Source', '1password', '-Vault', $target)
     if ($Hostname) { $bootArgs += @('-Hostname', $Hostname) }
