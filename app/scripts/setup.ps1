@@ -246,6 +246,18 @@ if (-not $BootstrapOnly) {
     if ($TokenItem) { $bootArgs += @('-TokenItem', $TokenItem) }
     if ($KeepServiceAccount) { $bootArgs += '-KeepServiceAccount' }
     if ($DryRun) { $bootArgs += '-DryRun' }
+
+    # In-process self-call must use a hashtable splat: an array splat binds
+    # positionally in parameter order and drops name/value alignment.
+    $bootHash = @{ BootstrapOnly = $true; Source = '1password'; Vault = $target }
+    if ($Hostname) { $bootHash.Hostname = $Hostname }
+    if ($emailsJoined -and -not $useOpRun) { $bootHash.Emails = $emailsJoined }
+    if ($Repo) { $bootHash.Repo = $Repo }
+    if ($PSBoundParameters.ContainsKey('GuestLocal') -and -not $useOpRun) { $bootHash.GuestLocal = $GuestLocal }
+    if ($TokenItem) { $bootHash.TokenItem = $TokenItem }
+    if ($KeepServiceAccount) { $bootHash.KeepServiceAccount = $true }
+    if ($DryRun) { $bootHash.DryRun = $true }
+
     $bootLabel = "setup.ps1 $($bootArgs -join ' ')"
     if ($useOpRun) { $bootLabel = "op run --env-file app/.env -- powershell $bootLabel" }
 
@@ -261,7 +273,7 @@ if (-not $BootstrapOnly) {
             finally { Pop-Location }
         }
         else {
-            & $PSCommandPath @bootArgs
+            & $PSCommandPath @bootHash
             $global:LASTEXITCODE = 0
         }
     }
