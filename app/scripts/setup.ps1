@@ -89,7 +89,7 @@ param(
     [string] $Source,
     [string] $Vault,
     [string] $Hostname,
-    [string] $Emails,
+    [string[]] $Emails,
     [string] $Repo,
     [string] $GuestLocal,
     [string] $TokenItem,
@@ -112,7 +112,9 @@ $names = @('CLOUDFLARE_API_TOKEN', 'CLOUDFLARE_HOSTNAME', 'CLOUDFLARE_ACCESS_ALL
 
 function FirstValue($Values) {
     foreach ($v in @($Values)) {
-        if ($null -ne $v -and "$v" -ne '') { return [string] $v }
+        if ($null -eq $v) { continue }
+        $s = if ($v -is [array]) { (@($v) -join ',') } else { [string] $v }
+        if ($s -ne '') { return $s }
     }
     return $null
 }
@@ -227,7 +229,8 @@ if (-not $BootstrapOnly) {
 
     $bootArgs = @('-BootstrapOnly', '-Source', '1password', '-Vault', $target)
     if ($Hostname) { $bootArgs += @('-Hostname', $Hostname) }
-    if ($Emails) { $bootArgs += @('-Emails', $Emails) }
+    $emailsJoined = if ($Emails) { @($Emails) -join ',' } else { $null }
+    if ($emailsJoined) { $bootArgs += @('-Emails', $emailsJoined) }
     if ($Repo) { $bootArgs += @('-Repo', $Repo) }
     if ($PSBoundParameters.ContainsKey('GuestLocal')) { $bootArgs += @('-GuestLocal', $GuestLocal) }
     if ($TokenItem) { $bootArgs += @('-TokenItem', $TokenItem) }
