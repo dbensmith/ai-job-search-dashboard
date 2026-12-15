@@ -434,11 +434,24 @@ export async function run({ env, fetchFn = fetch, exec = defaultExec, log = cons
     removeFile(BOOT_LOCAL_STATE);
   }
   const localState = dryRun && !hasBucket;
-  const init = () => tofu(["init", "-input=false", ...(localState ? ["-backend=false"] : [`-backend-config=bucket=${STATE_BUCKET}`, ...backendConfigArgs(envName)])]);
+  const init = () => tofu(["init", "-input=false", ...(localState ? ["-backend=false"] : ["-reconfigure", `-backend-config=bucket=${STATE_BUCKET}`, ...backendConfigArgs(envName)])]);
 
   // 3. Decide who manages the organization: OpenTofu if it created it earlier (it is in state), or if none exists yet.
   init();
-  const stateAddrs = localState ? [] : tofu(["state", "list"], { capture: true }).split("\n").map((l) => l.trim());
+  let stateAddrs = [];
+  if (!localState) {
+    try {
+      stateAddrs = tofu(["state", "list"], { capture: true, captureStderr: true }).split("\n").map((l) => l.trim());
+    } catch (e) {
+      const text = [e?.stderr, e?.stdout, e?.message].filter(Boolean).join("\n");
+      if (/No state file was found/i.test(text)) {
+        stateAddrs = [];
+      } else {
+        if (e?.stderr) process.stderr.write(e.stderr);
+        throw e;
+      }
+    }
+  }
   const inState = stateAddrs.includes(ORG_ADDR);
   const manageOrg = inState || !existingDomain;
   if (manageOrg && !c.teamName) {
@@ -507,7 +520,7 @@ export async function storeRecordsCredentials({ env, fetchFn = fetch, exec = def
   const creds = await r2Credentials(api, env, account);
   const tfEnv = { ...env, ...creds, CLOUDFLARE_ACCOUNT_ID: account, AWS_ENDPOINT_URL_S3: `https://${account}.r2.cloudflarestorage.com`, AWS_REGION: "auto", TF_IN_AUTOMATION: "1" };
   const tofu = (args, opts = {}) => exec("tofu", [`-chdir=${INFRA}`, ...args], { env: tfEnv, ...opts });
-  tofu(["init", "-input=false", `-backend-config=bucket=${STATE_BUCKET}`, ...backendConfigArgs(envName)]);
+  tofu(["init", "-input=false", "-reconfigure", `-backend-config=bucket=${STATE_BUCKET}`, ...backendConfigArgs(envName)]);
   const outputs = JSON.parse(tofu(["output", "-json"], { capture: true }) || "{}");
   const clientId = outputs.service_token_client_id?.value, secret = outputs.service_token_client_secret?.value;
   if (!clientId || !secret) throw new DeployError("No service token in the OpenTofu outputs. Run `mise run apply --confirm-apply` first.");

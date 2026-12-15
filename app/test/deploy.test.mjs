@@ -207,6 +207,65 @@ test("team already created by OpenTofu stays managed on later runs", async () =>
   assert.equal(tofuCmds(h).at(-1).env.TF_VAR_manage_org, "true");
 });
 
+test("empty remote state on first deploy: 'No state file was found' is treated as not in state", async () => {
+  const h = harness();
+  const stateOpts = [];
+  const exec = (cmd, args, opts = {}) => {
+    if (cmd === "tofu" && args.includes("state") && args.includes("list")) {
+      stateOpts.push(opts);
+      h.cmds.push({ line: [cmd, ...args].join(" "), env: opts.env });
+      const e = new DeployError("tofu state list failed");
+      e.stderr = "Error: No state file was found";
+      e.stdout = "";
+      throw e;
+    }
+    return h.exec(cmd, args, opts);
+  };
+  const r = await run(base(h, { exec }));
+  assert.equal(r.applied, false);
+  assert.equal(stateOpts.length, 1);
+  assert.equal(stateOpts[0].capture, true);
+  assert.equal(stateOpts[0].captureStderr, true);
+  // An existing Zero Trust team that is not in (empty) state stays unmanaged.
+  assert.equal(tofuCmds(h).at(-1).env.TF_VAR_manage_org, "false");
+});
+
+test("empty remote state: a real 'tofu state list' failure still throws and writes stderr", async () => {
+  const h = harness();
+  const exec = (cmd, args, opts = {}) => {
+    if (cmd === "tofu" && args.includes("state") && args.includes("list")) {
+      h.cmds.push({ line: [cmd, ...args].join(" "), env: opts.env });
+      const e = new DeployError("tofu state list failed");
+      e.stderr = "Error: failed to decrypt state";
+      e.stdout = "";
+      throw e;
+    }
+    return h.exec(cmd, args, opts);
+  };
+  const originalWrite = process.stderr.write;
+  let written = "";
+  process.stderr.write = (chunk) => { written += String(chunk); return true; };
+  try {
+    await assert.rejects(run(base(h, { exec })), (e) => e.stderr === "Error: failed to decrypt state");
+  } finally {
+    process.stderr.write = originalWrite;
+  }
+  assert.equal(written, "Error: failed to decrypt state");
+});
+
+test("remote tofu init includes -reconfigure for prd and stg in run()", async () => {
+  for (const envName of ["prd", "stg"]) {
+    const h = harness();
+    await run(base(h, { envName }));
+    const initCmd = tofuCmds(h).find((c) => c.line.includes(" init "));
+    assert.ok(initCmd, `${envName}: tofu init ran`);
+    assert.ok(initCmd.line.includes("-reconfigure"), `${envName}: init includes -reconfigure: ${initCmd.line}`);
+    assert.ok(initCmd.line.includes(`-backend-config=bucket=${STATE_BUCKET}`), `${envName}: init keeps the state bucket`);
+    if (envName === "stg") assert.ok(initCmd.line.includes("-backend-config=key=ai-job-search/stg.tfstate"));
+    else assert.ok(!initCmd.line.includes("-backend-config=key="), "prd keeps the default state key");
+  }
+});
+
 test("apply refuses without a fresh saved plan", async () => {
   const h = harness();
   await assert.rejects(run(base(h, { apply: true, planFresh: () => false })), /saved plan/);
@@ -563,6 +622,19 @@ test("records-credentials stg: uses the -stg item and hostname; a duplicate vaul
   const okCalls = [];
   assert.deepEqual(getVaultSnapshot("v", { exec: (cmd, args) => { okCalls.push([cmd, ...args].join(" ")); return '[{"title":"a"}]'; } }), [{ title: "a" }]);
   assert.ok(!okCalls.some((l) => l.includes("vault create")));
+});
+
+test("remote tofu init includes -reconfigure for prd and stg in storeRecordsCredentials", async () => {
+  for (const envName of ["prd", "stg"]) {
+    const h = recordsHarness({ listMode: "ok", snapshot: [] });
+    await storeRecordsCredentials({ env: { ...env, OP_VAULT_APP: "app-vault" }, exec: h.exec, fetchFn: h.fetchFn, log: h.log, writeFile: h.writeFile, removeFile: h.removeFile, envName });
+    const initCall = h.calls.find((c) => c.line.startsWith("tofu") && c.line.includes(" init "));
+    assert.ok(initCall, `${envName}: tofu init ran`);
+    assert.ok(initCall.line.includes("-reconfigure"), `${envName}: init includes -reconfigure: ${initCall.line}`);
+    assert.ok(initCall.line.includes(`-backend-config=bucket=${STATE_BUCKET}`), `${envName}: init keeps the state bucket`);
+    if (envName === "stg") assert.ok(initCall.line.includes("-backend-config=key=ai-job-search/stg.tfstate"));
+    else assert.ok(!initCall.line.includes("-backend-config=key="), "prd keeps the default state key");
+  }
 });
 
 test("records-credentials: refuses to write consumer credentials into the deploy vault", async () => {
