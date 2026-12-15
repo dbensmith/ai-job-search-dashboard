@@ -81,7 +81,7 @@ flag "--keep-service-account" help="1password only: do not create a new CI servi
 flag "--token-item <item>" help="1password only: adopt an existing API Credential item (name or ID) holding the token; it is renamed ai-job-search-cloudflare-deploy-token"
 flag "--hostname <hostname>" help="Dashboard hostname on a Cloudflare zone"
 flag "--emails <emails>" help="Sign-in emails, comma-separated"
-flag "--guest-local <name>" help="Guest alias before the @ (default job-search-guest; empty to skip)"
+flag "--guest-local <name>" help="Guest alias before the @; opt-in only, nothing added by default"
 flag "--repo <repo>" help="owner/name (default: this clone's repo)"
 '''
 run = "bash scripts/setup.sh"

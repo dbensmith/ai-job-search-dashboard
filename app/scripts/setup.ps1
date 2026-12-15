@@ -55,7 +55,8 @@
 
 .PARAMETER GuestLocal
   Local part of the guest sign-in alias (<GuestLocal>@<zone>) added to
-  -Emails once. Default job-search-guest; pass an empty string to skip.
+  -Emails once. Opt-in only: unset by default, so nothing is added unless
+  you pass -GuestLocal explicitly.
 
 .PARAMETER TokenItem
   Bootstrap mode (mise's --token-item): adopt an existing API Credential item
@@ -107,7 +108,6 @@ $envFile = Join-Path $appRoot '.env'
 $tokenItemName = 'ai-job-search-cloudflare-deploy-token'
 $settingsItemName = 'ai-job-search-deploy-settings'
 $tfeItemName = 'ai-job-search-tf-encryption'
-$legacyItemName = 'ai-job-search'
 $names = @('CLOUDFLARE_API_TOKEN', 'CLOUDFLARE_HOSTNAME', 'CLOUDFLARE_ACCESS_ALLOWED_EMAILS')
 
 function FirstValue($Values) {
@@ -132,11 +132,46 @@ function Assert-NativeOk([string] $What) {
     if ($LASTEXITCODE -ne 0) { throw "$What failed with exit code $LASTEXITCODE" }
 }
 
-function Read-Op([string] $Ref) {
-    if ($DryRun) { return $null }
-    $value = op read $Ref 2>$null
-    if ($LASTEXITCODE -eq 0 -and $value) { return ([string] $value).Trim() }
-    return $null
+function Get-ExistingValues([string] $VaultName) {
+    # One secret-revealing query for the whole bootstrap: a single
+    # `op run --env-file` resolving the token, settings and state-key
+    # references into a child process that emits them as JSON. One desktop
+    # approval instead of one per field. All-or-nothing: if any referenced
+    # item or field is missing, op run fails and we fall back to parameters
+    # and prompts (no further reads).
+    $result = @{ token = $null; hostname = $null; emails = $null; tfe = $null }
+    if ($DryRun -or -not $VaultName) { return $result }
+    $tmpEnv = Join-Path $env:TEMP ("op-seed-" + [guid]::NewGuid().ToString('N') + ".env")
+    $tmpChild = Join-Path $env:TEMP ("op-seed-" + [guid]::NewGuid().ToString('N') + ".ps1")
+    try {
+        $refs = @(
+            "BOOTSTRAP_TOKEN=op://$VaultName/$tokenItemName/credential",
+            "BOOTSTRAP_HOSTNAME=op://$VaultName/$settingsItemName/hostname",
+            "BOOTSTRAP_EMAILS=op://$VaultName/$settingsItemName/allowed_emails",
+            "BOOTSTRAP_TFE=op://$VaultName/$tfeItemName/password"
+        )
+        Set-Content -Path $tmpEnv -Value $refs -Encoding utf8
+        Set-Content -Path $tmpChild -Encoding utf8 -Value @(
+            '$o = [ordered]@{ token = $env:BOOTSTRAP_TOKEN; hostname = $env:BOOTSTRAP_HOSTNAME; emails = $env:BOOTSTRAP_EMAILS; tfe = $env:BOOTSTRAP_TFE }',
+            '$o | ConvertTo-Json -Compress'
+        )
+        $psExe = Join-Path $PSHOME 'powershell.exe'
+        if (-not (Test-Path $psExe)) { $psExe = 'powershell' }
+        $out = op run --env-file $tmpEnv -- $psExe -NoProfile -ExecutionPolicy Bypass -File $tmpChild 2>$null
+        if ($LASTEXITCODE -ne 0 -or -not $out) { return $result }
+        $parsed = ([string] $out | ConvertFrom-Json)
+        foreach ($k in @('token', 'hostname', 'emails', 'tfe')) {
+            $v = $parsed.$k
+            if ($v) { $result[$k] = [string] $v }
+        }
+        return $result
+    }
+    catch {
+        return $result
+    }
+    finally {
+        Remove-Item $tmpEnv, $tmpChild -ErrorAction SilentlyContinue
+    }
 }
 
 function Test-OpItem([string] $Title, [string] $VaultName) {
@@ -167,13 +202,6 @@ function Get-EnvTfe {
     }
     if ($found) { return $found.Trim("'") }
     return $null
-}
-
-function Get-OpTfe([string] $VaultName) {
-    if (-not $VaultName) { return $null }
-    $v = Read-Op "op://$VaultName/$tfeItemName/password"
-    if ($v) { return $v }
-    return (Read-Op "op://$VaultName/$legacyItemName/tf_encryption")
 }
 
 function New-Tfe {
@@ -307,7 +335,11 @@ if (-not $source) { $source = '1password' }
 if ($source -notin @('env', '1password')) { throw 'source must be env or 1password' }
 
 $hostName = FirstValue @($Hostname, $env:usage_hostname, $env:CLOUDFLARE_HOSTNAME)
-$emails = FirstValue @($Emails, $env:usage_emails, $env:EMAILS, $env:CLOUDFLARE_ACCESS_ALLOWED_EMAILS)
+# NOT $emails: the [string[]] $Emails parameter owns that (case-insensitive)
+# name, and assignments to a typed parameter variable are converted back to
+# string[], which made ConvertTo-Json emit the emails value as an array and
+# op stored null. Keep the local scalar under a different name.
+$allowedEmails = FirstValue @($Emails, $env:usage_emails, $env:EMAILS, $env:CLOUDFLARE_ACCESS_ALLOWED_EMAILS)
 $repo = FirstValue @($Repo, $env:usage_repo, $env:REPO)
 if (-not $repo -and -not $DryRun) {
     $repo = (gh repo view --json nameWithOwner -q .nameWithOwner 2>$null)
@@ -322,7 +354,7 @@ elseif ($null -ne [Environment]::GetEnvironmentVariable('usage_guest_local')) {
     $guestLocal = [Environment]::GetEnvironmentVariable('usage_guest_local')
 }
 else {
-    $guestLocal = FirstValue @($env:GUEST_LOCAL, 'job-search-guest')
+    $guestLocal = $env:GUEST_LOCAL
 }
 
 $adopt = FirstValue @($TokenItem, $env:usage_token_item)
@@ -330,6 +362,7 @@ $keepSa = $KeepServiceAccount -or ($env:usage_keep_service_account -notin @($nul
 $vault = FirstValue @($TargetVault, $Vault, $env:usage_vault, $env:OP_VAULT_BOOTSTRAP, 'ai-job-search-bootstrap')
 $token = $env:CLOUDFLARE_API_TOKEN
 $tokenFromItem = $false
+$existing = @{}
 
 Write-Host "==> bootstrap (source=$source, vault=$vault, repo=$repo)"
 
@@ -356,11 +389,17 @@ if ($source -eq '1password') {
         }
     }
 
-    if (-not $hostName) { $hostName = Read-Op "op://$vault/$settingsItemName/hostname" }
-    if (-not $emails) { $emails = Read-Op "op://$vault/$settingsItemName/allowed_emails" }
-    if (-not $token) {
-        $token = Read-Op "op://$vault/$tokenItemName/credential"
-        if ($token) { $tokenFromItem = $true }
+    # One batch query for every value still missing (see Get-ExistingValues):
+    # a single op run resolving whichever canonical items already exist.
+    $existing = @{}
+    if (-not $token -or -not $hostName -or -not $allowedEmails) {
+        $existing = Get-ExistingValues $vault
+        if (-not $hostName) { $hostName = $existing.hostname }
+        if (-not $allowedEmails) { $allowedEmails = $existing.emails }
+        if (-not $token -and $existing.token) {
+            $token = $existing.token
+            $tokenFromItem = $true
+        }
     }
 }
 
@@ -368,9 +407,9 @@ if (-not $hostName) {
     if ($DryRun) { $hostName = 'dashboard.example.com' }
     else { $hostName = Read-Host 'Dashboard hostname on a zone in your Cloudflare account' }
 }
-if (-not $emails) {
-    if ($DryRun) { $emails = 'you@example.com' }
-    else { $emails = Read-Host 'Sign-in email(s), comma-separated' }
+if (-not $allowedEmails) {
+    if ($DryRun) { $allowedEmails = 'you@example.com' }
+    else { $allowedEmails = Read-Host 'Sign-in email(s), comma-separated' }
 }
 if (-not $token) {
     if ($DryRun) { $token = '<token>' }
@@ -405,9 +444,9 @@ else {
 
 if ($guestLocal) {
     $guest = "$guestLocal@$zone"
-    $list = @($emails.Split(',') | ForEach-Object { $_.Trim() })
+    $list = @($allowedEmails.Split(',') | ForEach-Object { $_.Trim() })
     if ($guest -notin $list) {
-        $emails = if ($emails) { "$emails,$guest" } else { $guest }
+        $allowedEmails = if ($allowedEmails) { "$allowedEmails,$guest" } else { $guest }
         Write-Host "guest alias added: $guest"
     }
 }
@@ -426,7 +465,7 @@ if (-not $DryRun) {
 }
 
 if ($source -eq '1password') {
-    $tfe = Get-OpTfe $vault
+    $tfe = $existing.tfe
     if (-not $tfe) { $tfe = Get-EnvTfe }
     if (-not $tfe) { $tfe = New-Tfe }
 
@@ -483,7 +522,7 @@ if ($source -eq '1password') {
         category = 'SECURE_NOTE'
         fields   = @(
             @{ id = 'hostname'; label = 'hostname'; type = 'CONCEALED'; value = $hostName },
-            @{ id = 'allowed_emails'; label = 'allowed_emails'; type = 'CONCEALED'; value = $emails }
+            @{ id = 'allowed_emails'; label = 'allowed_emails'; type = 'CONCEALED'; value = $allowedEmails }
         )
     }
     Invoke-OpCreate $vault $body
@@ -520,7 +559,7 @@ if ($source -eq '1password') {
 }
 else {
     $tfe = Get-EnvTfe
-    if (-not $tfe) { $tfe = Get-OpTfe $env:OP_VAULT_BOOTSTRAP }
+    if (-not $tfe) { $tfe = (Get-ExistingValues $env:OP_VAULT_BOOTSTRAP).tfe }
     $keepExistingTfe = $false
     if (-not $tfe -and -not $DryRun) {
         $existing = gh secret list -R $repo --json name --jq '.[].name' 2>$null
@@ -543,7 +582,7 @@ else {
         Assert-NativeOk 'gh secret set CLOUDFLARE_API_TOKEN'
         $hostName | gh secret set CLOUDFLARE_HOSTNAME -R $repo
         Assert-NativeOk 'gh secret set CLOUDFLARE_HOSTNAME'
-        $emails | gh secret set CLOUDFLARE_ACCESS_ALLOWED_EMAILS -R $repo
+        $allowedEmails | gh secret set CLOUDFLARE_ACCESS_ALLOWED_EMAILS -R $repo
         Assert-NativeOk 'gh secret set CLOUDFLARE_ACCESS_ALLOWED_EMAILS'
     }
 

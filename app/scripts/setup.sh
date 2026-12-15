@@ -17,7 +17,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 SOURCE="${usage_source:-${SOURCE:-}}"; HOST="${usage_hostname:-${CLOUDFLARE_HOSTNAME:-}}"
 EMAILS="${usage_emails:-${EMAILS:-${CLOUDFLARE_ACCESS_ALLOWED_EMAILS:-}}}"; REPO="${usage_repo:-${REPO:-$(gh repo view --json nameWithOwner -q .nameWithOwner)}}"
-GUEST_LOCAL="${usage_guest_local-${GUEST_LOCAL-job-search-guest}}"; ADOPT="${usage_token_item:-}"
+GUEST_LOCAL="${usage_guest_local-${GUEST_LOCAL-}}"; ADOPT="${usage_token_item:-}"
 ITEM=ai-job-search  # pre-split single item: only read, for a tf_encryption field that must carry over
 TOKEN_ITEM=ai-job-search-cloudflare-deploy-token; SETTINGS_ITEM=ai-job-search-deploy-settings; TFE_ITEM=ai-job-search-tf-encryption
 NAMES=(CLOUDFLARE_API_TOKEN CLOUDFLARE_HOSTNAME CLOUDFLARE_ACCESS_ALLOWED_EMAILS)
@@ -60,7 +60,8 @@ while [[ "$cand" == *.* ]]; do
 done
 [ -n "$zone" ] || { echo "no Cloudflare zone found for $HOST (token needs Zone: Read)" >&2; exit 1; }
 
-# Optional guest alias <GUEST_LOCAL>@<zone>, added once. GUEST_LOCAL="" skips it.
+# Optional guest alias: only when explicitly requested with --guest-local NAME
+# (bash) or -GuestLocal NAME (setup.ps1). Nothing is added by default.
 # Create the matching Email Routing route to your inbox in Cloudflare (DEPLOY.md).
 if [ -n "$GUEST_LOCAL" ]; then
   case ",$EMAILS," in *",$GUEST_LOCAL@$zone,"*) ;; *) EMAILS="$EMAILS,$GUEST_LOCAL@$zone"; echo "guest alias added: $GUEST_LOCAL@$zone" ;; esac
