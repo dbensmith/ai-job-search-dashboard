@@ -13,6 +13,15 @@ inputs:
   mode:
     description: "dry-run (plan, read-only), plan (plan and save, creates the empty state bucket), apply (plan, then apply that plan)."
     default: dry-run
+  env:
+    description: "Target environment: prd or stg."
+    default: prd
+  spikes:
+    description: "'true' to run the S1/S2/S4 verification spikes after plan/apply; stg only, stg must already be applied."
+    default: "false"
+  hostname-stg:
+    description: Optional stg dashboard hostname override (when op-vault is not set). Empty derives it from hostname.
+    default: ""
   cloud:
     description: "'true' to run the preflight and Cloudflare steps; anything else builds the site and stops."
     default: "false"
@@ -50,6 +59,22 @@ inputs:
 runs:
   using: composite
   steps:
+    # Fail fast, before touching Cloudflare (or reading any setting): env must be prd/stg, and spikes are stg only.
+    - name: Validate env and spikes inputs
+      shell: bash
+      env:
+        DEPLOY_ENV: ${{ inputs.env }}
+        SPIKES: ${{ inputs.spikes }}
+      run: |
+        case "$DEPLOY_ENV" in
+          prd|stg) ;;
+          *) echo "::error::env must be prd or stg (got '$DEPLOY_ENV')."; exit 1 ;;
+        esac
+        if [ "$SPIKES" = "true" ] && [ "$DEPLOY_ENV" != "stg" ]; then
+          echo "::error::spikes are stg only: set env to stg (spikes write synthetic events and are refused on prd)."
+          exit 1
+        fi
+
     - name: Locate the dashboard code and the data
       id: where
       shell: bash
@@ -73,10 +98,11 @@ runs:
       shell: bash
       env:
         HOSTNAME_: ${{ inputs.hostname }}
+        HOSTNAME_STG_: ${{ inputs.hostname-stg }}
         EMAILS: ${{ inputs.allowed-emails }}
         OP_VAULT: ${{ inputs.op-vault }}
       run: |
-        for v in "$HOSTNAME_" "$OP_VAULT" ${EMAILS//,/ }; do
+        for v in "$HOSTNAME_" "$HOSTNAME_STG_" "$OP_VAULT" ${EMAILS//,/ }; do
           [ -n "$v" ] && echo "::add-mask::$v"
         done
         exit 0
@@ -145,11 +171,14 @@ runs:
         CLOUDFLARE_API_TOKEN: ${{ inputs.cloudflare-api-token }}
         TF_ENCRYPTION: ${{ inputs.tf-encryption }}
         CLOUDFLARE_HOSTNAME: ${{ inputs.hostname }}
+        CLOUDFLARE_HOSTNAME_STG: ${{ inputs.hostname-stg }}
         CLOUDFLARE_ACCESS_ALLOWED_EMAILS: ${{ inputs.allowed-emails }}
         CLOUDFLARE_ACCOUNT_ID: ${{ inputs.account-id }}
         CLOUDFLARE_ACCESS_TEAM_NAME: ${{ inputs.access-team-name }}
         COMMENT_FILE: /tmp/dashboard-report.md
-      run: mise run preflight-names
+        DEPLOY_ENV: ${{ inputs.env }}
+      run: |
+        if [ "$DEPLOY_ENV" = "stg" ]; then mise run preflight-names-stg; else mise run preflight-names; fi
 
     # Preflight 2: does the token work and have every permission? Names each one it lacks. Read-only.
     - name: "Preflight: Cloudflare token"
@@ -163,11 +192,14 @@ runs:
         CLOUDFLARE_API_TOKEN: ${{ inputs.cloudflare-api-token }}
         TF_ENCRYPTION: ${{ inputs.tf-encryption }}
         CLOUDFLARE_HOSTNAME: ${{ inputs.hostname }}
+        CLOUDFLARE_HOSTNAME_STG: ${{ inputs.hostname-stg }}
         CLOUDFLARE_ACCESS_ALLOWED_EMAILS: ${{ inputs.allowed-emails }}
         CLOUDFLARE_ACCOUNT_ID: ${{ inputs.account-id }}
         CLOUDFLARE_ACCESS_TEAM_NAME: ${{ inputs.access-team-name }}
         COMMENT_FILE: /tmp/dashboard-report.md
-      run: mise run preflight-token
+        DEPLOY_ENV: ${{ inputs.env }}
+      run: |
+        if [ "$DEPLOY_ENV" = "stg" ]; then mise run preflight-token-stg; else mise run preflight-token; fi
 
     # dry-run (PRs): creates nothing, plans against current state. plan: also ensures the empty state bucket.
     # apply: plans, then applies that same saved plan; refuses a plan that deletes or replaces anything.
@@ -182,18 +214,44 @@ runs:
         CLOUDFLARE_API_TOKEN: ${{ inputs.cloudflare-api-token }}
         TF_ENCRYPTION: ${{ inputs.tf-encryption }}
         CLOUDFLARE_HOSTNAME: ${{ inputs.hostname }}
+        CLOUDFLARE_HOSTNAME_STG: ${{ inputs.hostname-stg }}
         CLOUDFLARE_ACCESS_ALLOWED_EMAILS: ${{ inputs.allowed-emails }}
         CLOUDFLARE_ACCOUNT_ID: ${{ inputs.account-id }}
         CLOUDFLARE_ACCESS_TEAM_NAME: ${{ inputs.access-team-name }}
         COMMENT_FILE: /tmp/dashboard-report.md
         MODE: ${{ inputs.mode }}
+        DEPLOY_ENV: ${{ inputs.env }}
       run: |
         case "$MODE" in
-          dry-run) mise run plan ;;
-          plan)    mise run plan-save ;;
-          apply)   mise run apply --confirm-apply ;;
+          dry-run)
+            if [ "$DEPLOY_ENV" = "stg" ]; then mise run plan-stg; else mise run plan; fi ;;
+          plan)
+            if [ "$DEPLOY_ENV" = "stg" ]; then mise run plan-save-stg; else mise run plan-save; fi ;;
+          apply)
+            if [ "$DEPLOY_ENV" = "stg" ]; then mise run apply-stg --confirm-apply; else mise run apply --confirm-apply; fi ;;
           *) echo "::error::unknown mode '$MODE'"; exit 1 ;;
         esac
+
+    # Stg only, and only when asked. Requires stg to already be applied (mode apply in this run, or a previous
+    # apply): it reads the service token from the stg state and writes synthetic events to stg, never prd.
+    # With mode plan it therefore re-runs the spikes against the existing stg deployment without changing infra.
+    - name: Run stg spikes (S1/S2/S4)
+      if: inputs.cloud == 'true' && inputs.env == 'stg' && inputs.spikes == 'true'
+      shell: bash
+      working-directory: ${{ steps.where.outputs.root }}/app
+      env:
+        MISE_TRUSTED_CONFIG_PATHS: ${{ steps.where.outputs.root }}/app
+        OP_VAULT_BOOTSTRAP: ${{ inputs.op-vault }}
+        OP_SERVICE_ACCOUNT_TOKEN: ${{ inputs.op-vault != '' && inputs.op-service-account-token || '' }}
+        CLOUDFLARE_API_TOKEN: ${{ inputs.cloudflare-api-token }}
+        TF_ENCRYPTION: ${{ inputs.tf-encryption }}
+        CLOUDFLARE_HOSTNAME: ${{ inputs.hostname }}
+        CLOUDFLARE_HOSTNAME_STG: ${{ inputs.hostname-stg }}
+        CLOUDFLARE_ACCESS_ALLOWED_EMAILS: ${{ inputs.allowed-emails }}
+        CLOUDFLARE_ACCOUNT_ID: ${{ inputs.account-id }}
+        CLOUDFLARE_ACCESS_TEAM_NAME: ${{ inputs.access-team-name }}
+        COMMENT_FILE: /tmp/dashboard-report.md
+      run: mise run spikes-stg
 
     # Posts one comment per commit that ran the plan (or what to fix), so each push keeps its own result in the PR
     # history. A re-run of the same commit updates that commit's comment. Same-repo PRs only; the report has the

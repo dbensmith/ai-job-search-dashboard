@@ -100,6 +100,14 @@ run = "node deploy/with-settings.mjs node deploy/deploy.mjs --preflight-names"
 description = "Preflight 2 (same as CI): the token works and has every permission; names each one it lacks. Read-only"
 run = "node deploy/with-settings.mjs node deploy/deploy.mjs --preflight-token"
 
+[tasks.preflight-names-stg]
+description = "Preflight 1 for stg (same as CI when env is stg): names every missing or invalid setting. No network"
+run = "node deploy/with-settings.mjs node deploy/deploy.mjs --preflight-names --env stg"
+
+[tasks.preflight-token-stg]
+description = "Preflight 2 for stg (same as CI when env is stg): the token works and has every permission. Read-only"
+run = "node deploy/with-settings.mjs node deploy/deploy.mjs --preflight-token --env stg"
+
 [tasks.preflight]
 description = "Both preflight steps, as CI runs them (one process, so 1Password settings resolve once)"
 run = "node deploy/with-settings.mjs node deploy/deploy.mjs --preflight"
@@ -153,3 +161,18 @@ depends = ["install"]
 usage = '''flag "--confirm-apply" help="Required. Without it nothing is changed."
 '''
 run = "node scripts/apply.mjs --env stg"
+
+[tasks.migrate]
+description = "Idempotently apply migrations/*.sql to the prd D1 database (also runs automatically after apply)"
+depends = ["install"]
+run = "node deploy/with-settings.mjs node deploy/deploy.mjs --migrate"
+
+[tasks.migrate-stg]
+description = "Idempotently apply migrations/*.sql to the stg D1 database (also runs automatically after apply-stg)"
+depends = ["install"]
+run = "node deploy/with-settings.mjs node deploy/deploy.mjs --migrate --env stg"
+
+[tasks.spikes-stg]
+description = "Stg only: verify authenticated /api/health, then run the S2/S1/S4 verification spikes (writes synthetic events to stg)"
+depends = ["install"]
+run = "node deploy/with-settings.mjs node deploy/deploy.mjs --spikes --env stg"

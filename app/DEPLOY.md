@@ -10,7 +10,7 @@ Everything runs in GitHub Actions (`.github/workflows/deploy-dashboard.yml`); yo
 | Pull request (same repo, deploys on) | the same, a site build from the real data, preflight, **`tofu plan`** posted as a PR comment for every commit that changes `app/`, `tools/build_report.py`, `tracker/` or the workflow | No. Creates nothing, not even the state bucket |
 | Fork or Dependabot PR | tests, `tofu fmt`/`validate` only (GitHub withholds secrets from them) | No |
 | Push to `master` (deploys on) | the same, then **apply** if the repository variable `DEPLOY_AUTO_APPLY` is `true`; otherwise plan only | Only with auto-apply on |
-| Manual run (Actions, *Dashboard*) | mode `plan` or `apply` (plans, then applies that plan) | Only in `apply` |
+| Manual run (Actions, *Dashboard*) | mode `plan` or `apply` (plans, then applies that plan); `env` `prd` (default) or `stg`; `spikes` (stg only) also runs the S1/S2/S4 verification spikes afterwards | Only in `apply` (plus synthetic spike events on stg when `spikes` is on) |
 
 Safeguards: apply refuses any plan that deletes or replaces a resource, the deployed page and `/api/health` are probed afterwards and the run fails unless Access blocks anonymous requests to both, and the hostname and emails are replaced in the PR comment and summary. GitHub Free private repositories have no required-reviewer gate for environments, so the approval step is: read the PR comment, merge, and keep `DEPLOY_AUTO_APPLY` off until you trust it.
 
@@ -56,6 +56,8 @@ The tasks that talk to Cloudflare read the settings from `app/.env` (or the envi
 | `mise run plan-save` | manual `plan` | same | Creates only the empty state bucket, saves the plan |
 | `mise run apply --confirm-apply` | manual `apply` / auto-apply | same | **Yes.** Refuses without the flag. Plan, then apply (one Node process via `app/scripts/apply.mjs`, so 1Password settings resolve once) |
 | `mise run plan-stg` / `plan-save-stg` / `apply-stg --confirm-apply` | same, for the `stg` environment | same | Same as their `prd` counterparts, in separate state |
+| `mise run migrate` / `migrate-stg` | post-apply D1 migrations step | settings, D1 reachable | Idempotently applies `migrations/*.sql` (sorted) to that environment's D1 database; also runs automatically after every `apply`/`apply-stg` |
+| `mise run spikes-stg` | `Run stg spikes (S1/S2/S4)` (manual `env=stg`, `spikes=true` only) | stg already applied | **Yes, stg only.** Verifies authenticated `/api/health`, then runs S2, S1 and S4; writes synthetic events to stg. Refused on `prd` |
 
 Agent sandbox note: `mise run check` works with no secrets and no Cloudflare access, so an agent can verify any change. Everything else needs the token and outbound HTTPS to `api.cloudflare.com` (and the R2 endpoint for state). Do not hand an agent the token if it should not be able to apply, because the token itself can change Cloudflare; the `--confirm-apply` flag is a guard against accidents, not a permission boundary. In 1Password mode, give the sandbox `OP_VAULT_BOOTSTRAP` and its own read-only service account token as `OP_SERVICE_ACCOUNT_TOKEN`.
 
@@ -67,17 +69,21 @@ Updating tools: Renovate bumps the tool versions in `mise.toml` and their checks
 
 The stg hostname is derived from the prd hostname by replacing its first label: `<first-label>-stg.<rest>` — `dashboard.example.com` becomes `dashboard-stg.example.com`, one level deep so the free Universal SSL wildcard `*.example.com` for the zone covers it. Set the optional `CLOUDFLARE_HOSTNAME_STG` to override the derived name (it is validated like `CLOUDFLARE_HOSTNAME` and redacted like it). Local entrypoints are cross-platform Node: `node deploy/setup.mjs` for bootstrap and `node scripts/apply.mjs` (plus `--env stg` where relevant) for plan-and-apply.
 
+Manual runs of the *Dashboard* workflow take an `env` input (`prd`, the default, or `stg`) selecting the separate state key, plan file and resources above, plus a `spikes` boolean (default off). `spikes` is stg only — the workflow and `deploy.mjs` refuse it on `prd` — and requires stg to already be applied (mode `apply` in the same run, or a previous apply; with mode `plan` it re-runs the spikes against the existing stg deployment without changing infrastructure). The optional repository variable `CLOUDFLARE_HOSTNAME_STG` overrides the derived stg hostname in CI exactly as it does locally.
+
 ```bash
 cd app
 mise run plan-stg                       # read-only plan
 mise run apply-stg --confirm-apply       # plan, then apply that plan
 
-# Apply the records schema to the stg D1 database (needs a D1-capable token):
-npx wrangler d1 migrations apply job-search-data-stg --remote
+# Apply the records schema (idempotent; also runs automatically after apply/apply-stg):
+mise run migrate-stg                     # or: mise run migrate   (prd)
 
 # Store the records API consumer credentials (service token, hostname, dates) in the app vault OP_VAULT_APP:
 mise run records-credentials-stg
 ```
+
+Every apply now runs the D1 migrations automatically, right after `tofu apply` and before the unauthenticated smoke test: each `app/migrations/*.sql` file, in lexicographic order, is applied with `wrangler d1 execute job-search-data-<env> --remote --yes --file migrations/<file>` (the files are `CREATE TABLE IF NOT EXISTS`/`INSERT OR IGNORE`, so re-applying is safe). Run `mise run migrate` / `migrate-stg` to apply them on their own. The smoke test retries only transient TLS/custom-domain propagation failures (network errors, Cloudflare 525/526/530); a response that is actually served — even a 200 — still fails the run immediately.
 
 `records-credentials` (prd) and `records-credentials-stg` read the service token from the encrypted state and write the API Credential item `ai-job-search-records` (prd) or `ai-job-search-records-stg` (stg) to the 1Password vault `OP_VAULT_APP` (default `ai-job-search`, created if missing; it must differ from `OP_VAULT_BOOTSTRAP`). The secret never prints. Remember that 1Password Families allows 1,000 service-account reads per day across the account (read once per session, never per tool call). Setup for harnesses, spikes S1-S4, D1 restore drills and the assumption register: [docs/records.md](../docs/records.md).
 
