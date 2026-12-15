@@ -85,9 +85,11 @@ Setup:
 
    | Item | Type | Fields | On re-run |
    |---|---|---|---|
-   | `ai-job-search-cloudflare-api-token` | API Credential | `credential` (the token), `hostname` (`api.cloudflare.com`), `valid from` and `expires` read from Cloudflare's token record (`valid from` is the setup date when the token has no start date; `expires` is left empty when it never expires) | Kept, dates refreshed; replaced only when a new token is given |
+   | `ai-job-search-cloudflare-deploy-token` | API Credential | `credential` (the token), `hostname` (`api.cloudflare.com`), `valid from` and `expires` read from Cloudflare's token record (`valid from` is the setup date when the token has no start date; `expires` is left empty when it never expires) | Kept, dates refreshed; replaced only when a new token is given |
    | `ai-job-search-deploy-settings` | Secure Note | `hostname`, `allowed_emails` (concealed, so `op` masks them) | Replaced |
    | `ai-job-search-tf-encryption` | Password | `password` (concealed): the generated one-line state key JSON; `notesPlain` says what it is | Never replaced. An older `tf_encryption` field on a pre-split `ai-job-search` item is carried over |
+
+   Cloudflare API tokens follow one pattern, `ai-job-search-cloudflare-<role>-token` (API Credential items: `credential`, `hostname` = `api.cloudflare.com`, `valid from`, `expires`): `…-deploy-token` above is the OpenTofu/Wrangler token (`CLOUDFLARE_API_TOKEN`). The export-only backup token is `ai-job-search-cloudflare-d1-export-token` (`CLOUDFLARE_D1_EXPORT_TOKEN`); create it when backups are turned on and add its reference line to `app/1password.env` then, so `op run` never resolves a missing item. Dashboard settings that are not keys (`hostname`, `allowed_emails`) never go on a token item — they live in `ai-job-search-deploy-settings`.
 
    `--token-item <name or ID>` adopts an API Credential item you already made for the token by renaming it. Re-runs read the token, hostname and emails from the items, so they ask only for what is missing.
 3. Creates a CI service account with read and write on that vault, and stores its token as the GitHub secret `OP_SERVICE_ACCOUNT_TOKEN` (skip with `--keep-service-account`).
@@ -107,7 +109,7 @@ Re-run with `--keep-service-account` to change settings without a new service ac
 The values themselves live only in the vault. `app/1password.env` is committed and holds references, with no values and no vault name:
 
 ```sh
-CLOUDFLARE_API_TOKEN=op://${OP_VAULT_BOOTSTRAP}/ai-job-search-cloudflare-api-token/credential
+CLOUDFLARE_API_TOKEN=op://${OP_VAULT_BOOTSTRAP}/ai-job-search-cloudflare-deploy-token/credential
 CLOUDFLARE_HOSTNAME=op://${OP_VAULT_BOOTSTRAP}/ai-job-search-deploy-settings/hostname
 CLOUDFLARE_ACCESS_ALLOWED_EMAILS=op://${OP_VAULT_BOOTSTRAP}/ai-job-search-deploy-settings/allowed_emails
 TF_ENCRYPTION=op://${OP_VAULT_BOOTSTRAP}/ai-job-search-tf-encryption/password
@@ -130,7 +132,7 @@ flowchart LR
     TOOLS["tofu / wrangler / tests"]
   end
   subgraph OP["1Password vault (OP_VAULT_BOOTSTRAP)"]
-    TOK["API Credential ai-job-search-cloudflare-api-token<br/>token, valid from, expires"]
+    TOK["API Credential ai-job-search-cloudflare-deploy-token<br/>token, valid from, expires"]
     ITEM["Secure Note ai-job-search-deploy-settings<br/>hostname, emails"]
     TFE["Password ai-job-search-tf-encryption<br/>TF_ENCRYPTION (JSON, concealed)"]
   end

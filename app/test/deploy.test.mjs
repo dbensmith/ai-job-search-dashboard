@@ -229,7 +229,7 @@ test("1Password mode: values arrive loaded by op run; a missing one is fixed in 
   const p = envProblems({ ...loaded, CLOUDFLARE_HOSTNAME: "https://x", CLOUDFLARE_API_TOKEN: "" });
   assert.deepEqual(p.map((x) => x.name), ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_HOSTNAME"]);
   assert.ok(p.every((x) => x.kind === "environment" && /\(vault ops\)/.test(x.fix)));
-  assert.match(p[0].fix, /item ai-job-search-cloudflare-api-token /);
+  assert.match(p[0].fix, /item ai-job-search-cloudflare-deploy-token /);
   assert.match(p[1].fix, /item ai-job-search-deploy-settings /);
 });
 
