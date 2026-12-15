@@ -93,7 +93,7 @@ const HELP = {
  */
 /** Which 1Password item (in the bootstrap vault) holds each deploy setting; app/1password.env references the same items. */
 export const OP_ITEMS = {
-  CLOUDFLARE_API_TOKEN: "ai-job-search-cloudflare-api-token",
+  CLOUDFLARE_API_TOKEN: "ai-job-search-cloudflare-deploy-token",
   CLOUDFLARE_HOSTNAME: "ai-job-search-deploy-settings",
   CLOUDFLARE_ACCESS_ALLOWED_EMAILS: "ai-job-search-deploy-settings",
   TF_ENCRYPTION: "ai-job-search-tf-encryption",

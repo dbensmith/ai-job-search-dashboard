@@ -5,7 +5,7 @@
 #   env:       the three settings and TF_ENCRYPTION become GitHub secrets; TF_ENCRYPTION also goes in app/.env (add the
 #              three settings there yourself for local tasks). Removes OP_VAULT_BOOTSTRAP (repository variable and app/.env).
 #   1password: creates the vault (if missing) and the three items app/1password.env references: the API Credential
-#              ai-job-search-cloudflare-api-token (token, valid-from and expiry dates read from Cloudflare), the
+#              ai-job-search-cloudflare-deploy-token (token, valid-from and expiry dates read from Cloudflare), the
 #              Secure Note ai-job-search-deploy-settings (hostname, allowed_emails) and the Password item
 #              ai-job-search-tf-encryption (state key JSON, concealed, created once). --token-item adopts an existing API Credential
 #              item (name or ID) by renaming it. Creates the CI service account (read and write on that vault
@@ -19,7 +19,7 @@ SOURCE="${usage_source:-${SOURCE:-}}"; HOST="${usage_hostname:-${CLOUDFLARE_HOST
 EMAILS="${usage_emails:-${EMAILS:-${CLOUDFLARE_ACCESS_ALLOWED_EMAILS:-}}}"; REPO="${usage_repo:-${REPO:-$(gh repo view --json nameWithOwner -q .nameWithOwner)}}"
 GUEST_LOCAL="${usage_guest_local-${GUEST_LOCAL-job-search-guest}}"; ADOPT="${usage_token_item:-}"
 ITEM=ai-job-search  # pre-split single item: only read, for a tf_encryption field that must carry over
-TOKEN_ITEM=ai-job-search-cloudflare-api-token; SETTINGS_ITEM=ai-job-search-deploy-settings; TFE_ITEM=ai-job-search-tf-encryption
+TOKEN_ITEM=ai-job-search-cloudflare-deploy-token; SETTINGS_ITEM=ai-job-search-deploy-settings; TFE_ITEM=ai-job-search-tf-encryption
 NAMES=(CLOUDFLARE_API_TOKEN CLOUDFLARE_HOSTNAME CLOUDFLARE_ACCESS_ALLOWED_EMAILS)
 ask() { local v; read -rp "$1: " v; echo "$v"; }
 setenv() { touch .env; grep -v "^$1=" .env > .env.tmp || true; [ -z "${2-}" ] || echo "$1=$2" >> .env.tmp; mv .env.tmp .env; }  # empty value: remove
