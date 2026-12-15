@@ -29,7 +29,18 @@ case "$SOURCE" in env|1password) ;; *) echo "source must be env or 1password" >&
 TOKEN_FROM_ITEM=""
 if [ "$SOURCE" = 1password ]; then
   VAULT="${usage_vault:-${OP_VAULT_BOOTSTRAP:-ai-job-search-bootstrap}}"
-  op vault get "$VAULT" >/dev/null 2>&1 || op vault create "$VAULT" >/dev/null
+  # Create the vault only when it genuinely does not exist. 1Password allows
+  # duplicate vault names, so a duplicate-vault or auth/session error must
+  # fail fast here instead of falling through to another `op vault create`.
+  if vault_err=$(op vault get "$VAULT" 2>&1 >/dev/null); then
+    :
+  elif printf %s "$vault_err" | grep -Eq 'More than one vault matches|RequestDelegatedSession|not signed in|locked|account is not signed in|authorization'; then
+    echo "$vault_err" >&2; exit 1
+  elif printf %s "$vault_err" | grep -Eq "isn't a vault|vault not found|could not find vault|does not have a vault"; then
+    op vault create "$VAULT" >/dev/null
+  else
+    echo "$vault_err" >&2; exit 1
+  fi
   if [ -n "$ADOPT" ] && [ "$ADOPT" != "$TOKEN_ITEM" ]; then
     if op item get "$TOKEN_ITEM" --vault "$VAULT" >/dev/null 2>&1; then
       echo "$TOKEN_ITEM already exists in $VAULT: archive it first, or drop --token-item" >&2; exit 1

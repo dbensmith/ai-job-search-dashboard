@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { checkEnv, compatibilityDate, run, DeployError, STATE_BUCKET, envProblems, secretsMode, preflightNames, preflightToken, planDestroys, redact, parseArgs, planPath, storeRecordsCredentials, RECORDS_ITEM } from "../deploy/deploy.mjs";
+import { checkEnv, compatibilityDate, run, DeployError, STATE_BUCKET, envProblems, secretsMode, preflightNames, preflightToken, preflight, planDestroys, redact, parseArgs, planPath, storeRecordsCredentials, RECORDS_ITEM } from "../deploy/deploy.mjs";
 import { buildAuthHeaders, runSpikeS1, SpikeError } from "../scripts/spike_verify.mjs";
 
 // Shared fixture values: change them here, not in each test.
@@ -282,6 +282,31 @@ test("preflight token: a stray DNS record is a warning, a Worker-owned hostname 
   assert.match(b.r[0], /already attached to Worker "ai-job-search-dashboard"/); assert.doesNotMatch(b.r[0], /⚠️/);
 });
 
+test("preflight: runs the names step then the token step in one call", async () => {
+  const { r, report } = reports();
+  await preflight(env, { fetchFn: fetcher(), report });
+  assert.equal(r.length, 2);
+  assert.match(r[0], /Preflight: settings/);
+  assert.match(r[1], /Zero Trust team exists/);
+});
+
+test("preflight: a names failure stops before any Cloudflare call", async () => {
+  const { r, report } = reports();
+  let called = false;
+  await assert.rejects(preflight({}, { fetchFn: async () => { called = true; throw new Error("must not be called"); }, report }), /Not configured/);
+  assert.equal(called, false);
+  assert.equal(r.length, 1);
+  assert.match(r[0], /not configured/);
+});
+
+test("preflight: a token failure still reports after the names step passed", async () => {
+  const { r, report } = reports();
+  await assert.rejects(preflight(env, { fetchFn: fetcher({ zone: "other.net" }), report }), /Token check failed/);
+  assert.equal(r.length, 2);
+  assert.match(r[0], /Preflight: settings/);
+  assert.match(r[1], /No Cloudflare zone/);
+});
+
 test("dry run creates nothing: no state bucket, local state, no lock, and the report hides the hostname and emails", async () => {
   const h = harness(); const { r, report } = reports();
   await run(base(h, { dryRun: true, report, fetchFn: fetcher({ bucket: false }) }));
@@ -424,4 +449,59 @@ test("records-credentials: refuses to write consumer credentials into the deploy
 test("parseArgs: --records-credentials", () => {
   assert.equal(parseArgs(["--records-credentials"]).recordsCredentials, true);
   assert.equal(parseArgs([]).recordsCredentials, false);
+});
+
+// --- bootstrap scripts (scripts/setup.ps1, scripts/setup.sh, mise.toml): structural, offline ---
+// The Windows bootstrap cannot run against a live `op` in tests, so pin the
+// shapes that broke live once: template-file item creation on Windows, one
+// upfront vault snapshot instead of per-item lookups, no duplicate vaults,
+// and a single-process preflight.
+const setupPs1 = readFileSync(new URL("../scripts/setup.ps1", import.meta.url), "utf8");
+const setupSh = readFileSync(new URL("../scripts/setup.sh", import.meta.url), "utf8");
+const miseToml = readFileSync(new URL("../mise.toml", import.meta.url), "utf8");
+
+test("setup.ps1: creates items from a BOM-free --template file, never via redirected stdin", () => {
+  assert.match(setupPs1, /op item create --vault \$VaultName --template \$tmpFile/);
+  assert.match(setupPs1, /\[Text\.UTF8Encoding\]::new\(\$false\)/);
+  assert.doesNotMatch(setupPs1, /item', 'create', '--vault', \$VaultName, '-'/);
+});
+
+test("setup.ps1: one upfront vault snapshot decides existence; no per-item lookups, no blind vault create", () => {
+  assert.match(setupPs1, /op item list --vault \$VaultName --format json/);
+  assert.match(setupPs1, /More than one vault matches/);
+  assert.match(setupPs1, /RequestDelegatedSession/);
+  assert.match(setupPs1, /isn't a vault\|vault not found\|could not find vault\|does not have a vault/);
+  assert.match(setupPs1, /Get-VaultSnapshot \$vault -CreateIfMissing/);
+  assert.doesNotMatch(setupPs1, /Test-OpItem/);
+  assert.doesNotMatch(setupPs1, /op item get/);
+  assert.doesNotMatch(setupPs1, /op vault create \$vault \*>/);
+});
+
+test("setup.ps1: reads only needed values from existing items, with a token-only tiered retry", () => {
+  assert.match(setupPs1, /function Get-ExistingValues\(\[string\] \$VaultName, \[switch\] \$NeedToken, \[switch\] \$NeedHostname, \[switch\] \$NeedEmails, \[switch\] \$NeedTfe\)/);
+  assert.match(setupPs1, /NeedToken -and \(Test-ExistingItem \$tokenItemName\)/);
+  assert.match(setupPs1, /NeedTfe -and \(Test-ExistingItem \$tfeItemName\)/);
+  assert.match(setupPs1, /if \(\$refs\.Count -eq 0\) \{ return \$result \}/);
+  assert.match(setupPs1, /BOOTSTRAP_TOKEN=op:\/\//);
+  assert.match(setupPs1, /\$refs\.Count -gt 1/);
+});
+
+test("setup.ps1: wraps the self-call in op run only when app/.env holds op:// references", () => {
+  assert.match(setupPs1, /Get-Content \$envFile -Raw/);
+  assert.match(setupPs1, /-match 'op:\/\//);
+});
+
+test("setup.sh: vault creation is guarded by the vault-get error, never a blind fallthrough", () => {
+  assert.match(setupSh, /op vault get "\$VAULT"/);
+  assert.match(setupSh, /More than one vault matches/);
+  assert.match(setupSh, /RequestDelegatedSession/);
+  assert.doesNotMatch(setupSh, /op vault get "\$VAULT" >\/dev\/null 2>&1 \|\| op vault create/);
+});
+
+test("mise.toml: preflight is one --preflight process; the separate CI steps stay", () => {
+  const preflightTask = miseToml.slice(miseToml.indexOf("[tasks.preflight]"), miseToml.indexOf("[tasks.plan]"));
+  assert.match(preflightTask, /run = "node deploy\/with-settings\.mjs node deploy\/deploy\.mjs --preflight"/);
+  assert.doesNotMatch(preflightTask, /depends = \["preflight-names", "preflight-token"\]/);
+  assert.match(miseToml, /\[tasks\.preflight-names\][\s\S]*?--preflight-names/);
+  assert.match(miseToml, /\[tasks\.preflight-token\][\s\S]*?--preflight-token/);
 });

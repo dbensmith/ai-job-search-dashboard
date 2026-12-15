@@ -9,6 +9,7 @@
 //
 //   node deploy/deploy.mjs --preflight-names   # checks every required secret/variable is set; says which are missing and where
 //   node deploy/deploy.mjs --preflight-token   # checks the token works and has each permission; names the missing ones
+//   node deploy/deploy.mjs --preflight         # both, in one process (one `op run` when settings come from 1Password)
 //   node deploy/deploy.mjs --dry-run       # read-only PLAN (pull requests): creates nothing, not even the state bucket
 //   node deploy/deploy.mjs                 # PLAN: ensures the state bucket, then tofu init, validate, plan
 //   node deploy/deploy.mjs --apply         # applies exactly the saved plan, smoke-tests
@@ -208,6 +209,14 @@ export async function preflightToken(env, { fetchFn = fetch, report = makeReport
   }
   report(`### Preflight: Cloudflare token\n\n${lines.join("\n")}`, { comment: false });
   return { warnings };
+}
+
+/** Both preflight steps in one process, so `mise run preflight` resolves the 1Password settings once (`op run` runs in
+ * with-settings.mjs around this process) instead of once per step. The names step still fails first, before any
+ * Cloudflare call, exactly as the separate CI steps do. */
+export async function preflight(env, { fetchFn = fetch, report = makeReport(env) } = {}) {
+  preflightNames(env, report);
+  return preflightToken(env, { fetchFn, report });
 }
 
 export function makeApi(env, fetchFn = fetch) {
@@ -415,6 +424,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     if (process.env.GITHUB_ACTIONS && process.env.OP_VAULT_BOOTSTRAP) {
       for (const v of [process.env.CLOUDFLARE_HOSTNAME, ...(process.env.CLOUDFLARE_ACCESS_ALLOWED_EMAILS || "").split(",")].map((x) => x?.trim()).filter(Boolean)) console.log(`::add-mask::${v}`);
     }
+    if (argv.includes("--preflight")) return preflight(process.env);
     if (argv.includes("--preflight-names")) return preflightNames(process.env);
     if (argv.includes("--preflight-token")) return preflightToken(process.env);
     const { apply, dryRun, recordsCredentials, envName } = parseArgs(argv);

@@ -99,8 +99,8 @@ description = "Preflight 2 (same as CI): the token works and has every permissio
 run = "node deploy/with-settings.mjs node deploy/deploy.mjs --preflight-token"
 
 [tasks.preflight]
-description = "Both preflight steps, as CI runs them"
-depends = ["preflight-names", "preflight-token"]
+description = "Both preflight steps, as CI runs them (one process, so 1Password settings resolve once)"
+run = "node deploy/with-settings.mjs node deploy/deploy.mjs --preflight"
 
 [tasks.plan]
 description = "Dry-run plan against current Cloudflare state. Read-only: creates nothing, not even the state bucket. Needs app/web (the Worker serves it)"
