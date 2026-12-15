@@ -497,15 +497,14 @@ export async function runSetup(opts = {}) {
     }
   }
 
-  let validFrom = "YYYY-MM-DD";
+  let validFrom = "-";
   let expires = "-";
   if (!dryRun) {
     const api = makeApi({ CLOUDFLARE_API_TOKEN: token }, fetchFn);
     let verify;
     try { verify = await api("/user/tokens/verify"); } catch { verify = await api(`/accounts/${zoneAccount}/tokens/verify`); }
     if (!verify || verify.status !== "active") throw new DeployError("the Cloudflare token is not active");
-    const today = o.today ? String(o.today) : new Date().toISOString().slice(0, 10);
-    validFrom = verify.not_before ? String(verify.not_before).slice(0, 10) : today;
+    validFrom = verify.not_before ? String(verify.not_before).slice(0, 10) : "-";
     expires = verify.expires_on ? String(verify.expires_on).slice(0, 10) : "-";
   }
 
@@ -527,11 +526,14 @@ export async function runSetup(opts = {}) {
       rememberItem(TFE_ITEM, "PASSWORD");
     }
     if (tokenFromItem) {
-      step(`op item edit ${TOKEN_ITEM} dates`, () => {
-        const args = ["item", "edit", TOKEN_ITEM, "--vault", vault, `validFrom=${validFrom}`];
-        if (expires !== "-") args.push(`expires=${expires}`);
-        assertOk(exec("op", args, { capture: true, captureStderr: true }), "op item edit");
-      });
+      const args = [];
+      if (validFrom !== "-") args.push(`validFrom=${validFrom}`);
+      if (expires !== "-") args.push(`expires=${expires}`);
+      if (args.length) {
+        step(`op item edit ${TOKEN_ITEM} dates`, () => {
+          assertOk(exec("op", ["item", "edit", TOKEN_ITEM, "--vault", vault, ...args], { capture: true, captureStderr: true }), "op item edit");
+        });
+      }
     } else {
       if (existsItem(TOKEN_ITEM)) {
         step(`archive existing ${TOKEN_ITEM}`, () => assertOk(exec("op", ["item", "delete", TOKEN_ITEM, "--vault", vault, "--archive"], { capture: true, captureStderr: true }), "op item delete"));
@@ -539,7 +541,7 @@ export async function runSetup(opts = {}) {
       const fields = [
         { id: "credential", label: "credential", type: "CONCEALED", value: token },
         { id: "hostname", label: "hostname", type: "STRING", value: "api.cloudflare.com" },
-        { id: "validFrom", label: "valid from", type: "DATE", value: validFrom },
+        ...(validFrom !== "-" ? [{ id: "validFrom", label: "valid from", type: "DATE", value: validFrom }] : []),
         ...(expires !== "-" ? [{ id: "expires", label: "expires", type: "DATE", value: expires }] : []),
       ];
       createOpItem(vault, { title: TOKEN_ITEM, category: "API_CREDENTIAL", fields }, { exec, log, dryRun, writeFile, removeFile, tmpDir });

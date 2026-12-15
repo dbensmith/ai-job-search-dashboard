@@ -17,7 +17,7 @@ function opError(stderr) {
   return e;
 }
 
-function makeHarness({ snapshot = [], listMode = "ok", values = {}, envFileContent = null, secretList = [], saToken = "SA-TOKEN-SECRET" } = {}) {
+function makeHarness({ snapshot = [], listMode = "ok", values = {}, envFileContent = null, secretList = [], saToken = "SA-TOKEN-SECRET", verify = null } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "setup-test-"));
   const envFile = join(dir, ".env");
   if (envFileContent !== null) writeFileSync(envFile, envFileContent, "utf8");
@@ -71,7 +71,7 @@ function makeHarness({ snapshot = [], listMode = "ok", values = {}, envFileConte
     const u = String(url);
     const ok = (result) => new Response(JSON.stringify({ success: true, result }), { status: 200 });
     if (u.includes("/zones?name=")) return ok(u.endsWith("=example.com") ? [{ id: "zone-id", name: "example.com", account: { id: "acct" } }] : []);
-    if (u.endsWith("/user/tokens/verify")) return ok({ id: "tid", status: "active", not_before: "2026-01-02T00:00:00Z", expires_on: "2027-01-02T00:00:00Z" });
+    if (u.endsWith("/user/tokens/verify")) return ok(verify ?? { id: "tid", status: "active", not_before: "2026-01-02T00:00:00Z", expires_on: "2027-01-02T00:00:00Z" });
     throw new Error(`unexpected fetch ${u}`);
   };
   const logs = [];
@@ -242,7 +242,72 @@ test("re-run with a missing settings item: token read from its item, dates refre
     assert.deepEqual(h.opRunRefs[0].lines, [`BOOTSTRAP_TOKEN=op://ai-job-search-bootstrap/${TOKEN_ITEM}/credential`]);
     assert.ok(!h.opRunRefs[0].lines.join(" ").includes("BOOTSTRAP_TFE"), "TF_ENCRYPTION is never read when its item exists");
     assert.deepEqual(h.createdItems.map((c) => c.item.title), [SETTINGS_ITEM], "token and tfe items are kept");
-    assert.ok(h.calls.some((c) => c.line.startsWith(`op item edit ${TOKEN_ITEM}`) && c.line.includes("validFrom=2026-01-02")));
+    assert.ok(h.calls.some((c) => c.line.startsWith(`op item edit ${TOKEN_ITEM}`) && c.line.includes("validFrom=2026-01-02") && c.line.includes("expires=2027-01-02")));
+  } finally { h.cleanup(); }
+});
+
+test("token dates: a past not_before with expires_on sets both validFrom and expires", async () => {
+  const h = makeHarness({
+    snapshot: [
+      { title: TOKEN_ITEM, id: "1", category: "API_CREDENTIAL" },
+      { title: TFE_ITEM, id: "2", category: "PASSWORD" },
+    ],
+    values: { [`${TOKEN_ITEM}/credential`]: "ITEM-TOKEN" },
+    verify: { id: "tid", status: "active", not_before: "2025-06-15T00:00:00Z", expires_on: "2028-06-15T00:00:00Z" },
+  });
+  try {
+    const { prompt } = makePrompt();
+    const r = await runSetup(deps(h, {
+      argv: ["--source", "1password", "--vault", "ai-job-search-bootstrap", "--hostname", "dashboard.example.com", "--emails", "a@example.com", "--repo", "owner/repo", "--keep-service-account"],
+      prompt,
+    }));
+    assert.equal(r.tokenFromItem, true);
+    const edit = h.calls.find((c) => c.line.startsWith(`op item edit ${TOKEN_ITEM}`));
+    assert.ok(edit, "the token item dates are refreshed");
+    assert.ok(edit.line.includes("validFrom=2025-06-15"), `past not_before is kept as validFrom: ${edit.line}`);
+    assert.ok(edit.line.includes("expires=2028-06-15"), `expires_on is kept as expires: ${edit.line}`);
+  } finally { h.cleanup(); }
+});
+
+test("token dates: re-run with no not_before and no expires_on skips op item edit entirely", async () => {
+  const h = makeHarness({
+    snapshot: [
+      { title: TOKEN_ITEM, id: "1", category: "API_CREDENTIAL" },
+      { title: TFE_ITEM, id: "2", category: "PASSWORD" },
+    ],
+    values: { [`${TOKEN_ITEM}/credential`]: "ITEM-TOKEN" },
+    verify: { id: "tid", status: "active" },
+  });
+  try {
+    const { prompt } = makePrompt();
+    const r = await runSetup(deps(h, {
+      argv: ["--source", "1password", "--vault", "ai-job-search-bootstrap", "--hostname", "dashboard.example.com", "--emails", "a@example.com", "--repo", "owner/repo", "--keep-service-account"],
+      prompt,
+    }));
+    assert.equal(r.tokenFromItem, true);
+    assert.ok(!h.calls.some((c) => c.line.startsWith(`op item edit ${TOKEN_ITEM}`)), "no dates returned: the token item is not edited, so any manually-set valid from date is preserved");
+    assert.deepEqual(h.createdItems.map((c) => c.item.title), [SETTINGS_ITEM], "the rest of setup still runs");
+  } finally { h.cleanup(); }
+});
+
+test("token dates: new token item with no not_before omits the validFrom field", async () => {
+  const h = makeHarness({
+    snapshot: [],
+    verify: { id: "tid", status: "active", expires_on: "2027-01-02T00:00:00Z" },
+  });
+  try {
+    const { prompt } = makePrompt();
+    const r = await runSetup(deps(h, {
+      argv: ["--source", "1password", "--vault", "ai-job-search-bootstrap", "--hostname", "dashboard.example.com", "--emails", "a@example.com", "--repo", "owner/repo", "--keep-service-account"],
+      prompt,
+    }));
+    assert.equal(r.tokenFromItem, false);
+    const tokenItem = h.createdItems.find((c) => c.item.title === TOKEN_ITEM);
+    assert.ok(tokenItem, "the token item is created");
+    assert.ok(!tokenItem.item.fields.some((f) => f.id === "validFrom"), "no not_before: no fabricated validFrom field");
+    assert.deepEqual(Object.fromEntries(tokenItem.item.fields.map((f) => [f.id, f.value])), {
+      credential: "CF-TOKEN-SECRET", hostname: "api.cloudflare.com", expires: "2027-01-02",
+    });
   } finally { h.cleanup(); }
 });
 
