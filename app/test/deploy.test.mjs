@@ -2,12 +2,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { checkEnv, compatibilityDate, run, DeployError, STATE_BUCKET, envProblems, secretsMode, preflightNames, preflightToken, preflight, planDestroys, redact, parseArgs, planPath, planAndApply, stgHostname, hostFor, recordsItemFor, getVaultSnapshot, storeRecordsCredentials, RECORDS_ITEM } from "../deploy/deploy.mjs";
+import { checkEnv, compatibilityDate, run, DeployError, STATE_BUCKET, envProblems, secretsMode, preflightNames, preflightToken, preflight, planDestroys, redact, parseArgs, planPath, planAndApply, stgHostname, hostFor, recordsItemFor, getVaultSnapshot, storeRecordsCredentials, RECORDS_ITEM, defaultExec } from "../deploy/deploy.mjs";
 import { buildAuthHeaders, runSpikeS1, runSpikeS2, parseArgs as parseSpikeArgs, SpikeError } from "../scripts/spike_verify.mjs";
 import { runApply, parseApplyArgs } from "../scripts/apply.mjs";
 
 // Shared fixture values: change them here, not in each test.
 const HOST = "dashboard.example.com", ZONE = "example.com", TEAM = "example", EMAIL = "me@example.com";
+const STG_HOST = "dashboard-stg.example.com", ZONE_ID = "zoneid", TEAM_DOMAIN = "team.cloudflareaccess.com", VAULT_BOOT = "vault-bootstrap-fake", VAULT_APP = "vault-app-fake";
 const env = { CLOUDFLARE_API_TOKEN: "SECRET-TOKEN-123", CLOUDFLARE_ACCOUNT_ID: "acct", CLOUDFLARE_HOSTNAME: HOST.replace("dashboard", "Dashboard"), CLOUDFLARE_ACCESS_ALLOWED_EMAILS: `${EMAIL}, you@example.com` };
 const template = readFileSync(new URL("../wrangler.toml", import.meta.url), "utf8");
 
@@ -33,7 +34,7 @@ function fetcher({ orgDomain = "team.cloudflareaccess.com", siteStatus = 302, ap
 function harness({ destroys = [], state = "", teamDomain = "team.cloudflareaccess.com" } = {}) {
   const cmds = []; const files = {};
   const exec = (cmd, args, opts = {}) => {
-    cmds.push({ line: [cmd, ...args].join(" "), env: opts.env });
+    cmds.push({ line: [cmd, ...args].join(" "), cmd, args: [...args], env: opts.env, opts });
     if (args.includes("state")) return state;
     if (args.includes("show") && args.includes("-json")) return JSON.stringify({ resource_changes: destroys.map((address) => ({ address, change: { actions: ["delete"] } })) });
     if (args.includes("show")) return `Plan for ${HOST} allowing ${EMAIL}`;
@@ -221,8 +222,10 @@ test("empty remote state on first deploy: 'No state file was found' is treated a
     }
     return h.exec(cmd, args, opts);
   };
-  const r = await run(base(h, { exec }));
+  const logs = [];
+  const r = await run(base(h, { exec, log: (m) => logs.push(String(m)) }));
   assert.equal(r.applied, false);
+  assert.match(logs.join("\n"), /no remote state yet/, "the empty-state fallback is logged cleanly");
   assert.equal(stateOpts.length, 1);
   assert.equal(stateOpts[0].capture, true);
   assert.equal(stateOpts[0].captureStderr, true);
@@ -297,7 +300,7 @@ test("fails loudly if the page is served without Access", async () => {
 
 test("fails loudly if /api/health answers anonymously even when / is blocked", async () => {
   const h = harness();
-  await assert.rejects(run(base(h, { apply: true, fetchFn: fetcher({ siteStatus: 302, apiStatus: 200 }) })), /SECURITY: unauthenticated request to https:\/\/dashboard\.example\.com\/api\/health returned 200/);
+  await assert.rejects(run(base(h, { apply: true, fetchFn: fetcher({ siteStatus: 302, apiStatus: 200 }) })), /SECURITY: unauthenticated request to https:\/\/\*\*\*\/api\/health returned 200/);
 });
 
 test("wrangler.toml runs the Worker first for the API and serves the static site folder otherwise", () => {
@@ -341,8 +344,10 @@ test("preflight names report which mode is active and which names are absent in 
   assert.match(gh.r[0], /OP_VAULT_BOOTSTRAP not set/);
   assert.match(gh.r[0], /settings\/secrets\/actions\/new/);
   const op = reports();
-  assert.throws(() => preflightNames({ OP_VAULT_BOOTSTRAP: "ops", GITHUB_REPOSITORY: "me/repo", ...env, CLOUDFLARE_HOSTNAME: "" }, op.report), /CLOUDFLARE_HOSTNAME/);
-  assert.match(op.r[0], /1Password \(OP_VAULT_BOOTSTRAP=ops/);
+  assert.throws(() => preflightNames({ OP_VAULT_BOOTSTRAP: "opsvaultfake", GITHUB_REPOSITORY: "me/repo", ...env, CLOUDFLARE_HOSTNAME: "" }, op.report), /CLOUDFLARE_HOSTNAME/);
+  assert.match(op.r[0], /1Password \(OP_VAULT_BOOTSTRAP, read by op run from app\/1password\.env\)/);
+  assert.doesNotMatch(op.r[0], /opsvaultfake/, "the vault name itself never reaches the summary/comment");
+  assert.doesNotMatch(op.r[0], /OP_VAULT_BOOTSTRAP=/);
   assert.doesNotMatch(op.r[0], /actions\/new/); // nothing to set in GitHub
   const mixed = reports(); // the loader found both sources and handed the names preflight its message
   assert.throws(() => preflightNames({ OP_VAULT_BOOTSTRAP: "ops", PF_CONFIG_ERROR: "OP_VAULT_BOOTSTRAP is set (1Password), but CLOUDFLARE_API_TOKEN is also set", ...env }, mixed.report), /OP_VAULT_BOOTSTRAP/);
@@ -430,6 +435,162 @@ test("apply refuses a plan that deletes anything unless explicitly allowed", asy
 
 test("redact removes hostname and emails", () => {
   assert.equal(redact(`${HOST} ${EMAIL} ok`, { host: HOST, emails: [EMAIL] }), "*** *** ok");
+});
+
+test("redact removes account, zone, team, vault, hostnames and emails (longest-first)", () => {
+  const c = { host: HOST, hostname: HOST, hostStg: STG_HOST, hostnameStg: STG_HOST, hostnames: [HOST, STG_HOST, "stage.example.com"],
+    emails: [EMAIL, "you@example.com"], zoneName: ZONE, zoneId: ZONE_ID, account: "acct", teamName: "team", teamDomain: TEAM_DOMAIN,
+    vaultBootstrap: VAULT_BOOT, vaultApp: VAULT_APP };
+  const values = [HOST, STG_HOST, "stage.example.com", EMAIL, "you@example.com", ZONE, ZONE_ID, "acct", TEAM_DOMAIN, "team", VAULT_BOOT, VAULT_APP];
+  const out = redact(values.join(" "), c);
+  for (const v of values) assert.ok(!out.includes(v), `redact left ${v} in: ${out}`);
+  assert.equal(out, values.map(() => "***").join(" "), "longest-first: no partial residue such as ***.cloudflareaccess.com or ***.com");
+});
+
+test("defaultExec captureResult returns {stdout, stderr, status} without throwing; legacy shapes preserved", () => {
+  const ok = defaultExec(process.execPath, ["-e", "process.stdout.write('hi');process.stderr.write('warn')"], { captureResult: true });
+  assert.deepEqual(ok, { stdout: "hi", stderr: "warn", status: 0 });
+  const bad = defaultExec(process.execPath, ["-e", "process.stdout.write('out');process.exit(3)"], { captureResult: true });
+  assert.equal(bad.status, 3);
+  assert.equal(bad.stdout, "out");
+  assert.equal(defaultExec(process.execPath, ["-e", "process.stdout.write('x')"], { capture: true }), "x");
+  assert.throws(() => defaultExec(process.execPath, ["-e", "process.exit(2)"], { capture: true, captureStderr: true }), (e) => e.status === 2);
+});
+
+// --- CI leak redaction: captured tofu/wrangler output, preflight failures, infra sensitivity ---
+
+test("run(): tofu and wrangler output is captured and redacted in logs and report (plan)", async () => {
+  const runSensitives = [HOST, STG_HOST, EMAIL, "you@example.com", ZONE, "zone-id", "acct", TEAM_DOMAIN, VAULT_BOOT, VAULT_APP];
+  const noise = `noise ${runSensitives.join(" ")}`;
+  const h = harness();
+  const cmds = [];
+  const exec = (cmd, args, opts = {}) => {
+    cmds.push({ cmd, args: [...args], opts });
+    if (args.includes("state")) return "";
+    if (args.includes("show") && args.includes("-json")) return JSON.stringify({ resource_changes: [] });
+    if (args.includes("show")) return { stdout: `Plan ${noise}`, stderr: "", status: 0 };
+    if (args.includes("plan")) return { stdout: noise, stderr: noise, status: 0 };
+    return noise;
+  };
+  const logs = []; const { r, report } = reports();
+  await run(base(h, { exec, log: (m) => logs.push(String(m)), report, env: { ...env, OP_VAULT_BOOTSTRAP: VAULT_BOOT, OP_VAULT_APP: VAULT_APP } }));
+  const joined = `${logs.join("\n")}\n${r.join("\n")}`;
+  for (const v of runSensitives) assert.ok(!joined.includes(v), `leaked ${v} into log/report`);
+  assert.ok(logs.some((m) => m.includes("noise ***")), "captured tofu/wrangler output is logged, redacted");
+  const relevant = cmds.filter((c) => c.cmd === "tofu" || c.cmd === "npx");
+  assert.ok(relevant.length > 0);
+  for (const c of relevant) {
+    assert.equal(c.opts.capture, true, `${c.cmd} ${c.args.join(" ")} must capture stdout`);
+    assert.equal(c.opts.captureStderr, true, `${c.cmd} ${c.args.join(" ")} must capture stderr`);
+    assert.notEqual(c.opts.stdio, "inherit");
+  }
+});
+
+test("run(): every tofu and npx call is captured (never inherit), including bootstrap", async () => {
+  const h = harness();
+  await run(base(h, { fetchFn: fetcher({ bucket: false }) }));
+  const relevant = h.cmds.filter((c) => c.cmd === "tofu" || c.cmd === "npx");
+  assert.ok(relevant.length >= 8, relevant.map((c) => c.line).join("\n"));
+  assert.ok(relevant.some((c) => posix(c.line).includes("/infra/bootstrap")), "bootstrap calls are captured too");
+  assert.ok(relevant.some((c) => c.cmd === "npx"), "wrangler call is captured");
+  for (const c of relevant) {
+    assert.equal(c.opts.capture, true, c.line);
+    assert.equal(c.opts.captureStderr, true, c.line);
+    assert.equal(c.opts.stdio, undefined, c.line);
+  }
+});
+
+test("run(): tofu apply failures are redacted in the thrown DeployError (thrown and returned-status exec styles)", async () => {
+  const runSensitives = [HOST, STG_HOST, EMAIL, "you@example.com", ZONE, "zone-id", "acct", TEAM_DOMAIN, VAULT_BOOT, VAULT_APP];
+  const noise = runSensitives.join(" ");
+  for (const mode of ["throw", "status"]) {
+    const h = harness();
+    const logs = [];
+    const exec = (cmd, args, opts = {}) => {
+      h.cmds.push({ line: [cmd, ...args].join(" "), cmd, args: [...args], env: opts.env, opts });
+      if (args.includes("show") && args.includes("-json")) return JSON.stringify({ resource_changes: [] });
+      if (args.includes("state")) return "";
+      if (cmd === "tofu" && args.includes("apply")) {
+        if (mode === "throw") { const e = new DeployError(`tofu apply failed ${noise}`); e.stderr = `stderr ${noise}`; e.stdout = `stdout ${noise}`; e.status = 1; throw e; }
+        return { stdout: `stdout ${noise}`, stderr: `stderr ${noise}`, status: 1 };
+      }
+      return "";
+    };
+    await assert.rejects(
+      run(base(h, { apply: true, exec, log: (m) => logs.push(String(m)), env: { ...env, OP_VAULT_BOOTSTRAP: VAULT_BOOT, OP_VAULT_APP: VAULT_APP } })),
+      (e) => {
+        for (const v of runSensitives) {
+          assert.ok(!String(e.message).includes(v), `${mode}: message leaked ${v}`);
+          assert.ok(!String(e.stderr || "").includes(v), `${mode}: stderr leaked ${v}`);
+          assert.ok(!String(e.stdout || "").includes(v), `${mode}: stdout leaked ${v}`);
+        }
+        assert.equal(e.status, 1);
+        return true;
+      });
+    for (const v of runSensitives) assert.ok(!logs.join("\n").includes(v), `${mode}: log leaked ${v}`);
+  }
+});
+
+test("preflightToken(): failures redact hostname, zone and account in report, log and thrown error", async () => {
+  const sensitives = [HOST, STG_HOST, EMAIL, "you@example.com", ZONE, "zone-id", "acct", VAULT_BOOT];
+  const withLog = async (fn) => {
+    const original = console.log; const logs = [];
+    console.log = (m) => logs.push(String(m));
+    try { await fn(); } finally { console.log = original; }
+    return logs;
+  };
+  // Probe failures: the Cloudflare error paths carry the account id and zone id.
+  const a = reports(); let errA;
+  const logsA = await withLog(async () => {
+    errA = await preflightToken({ ...env, OP_VAULT_BOOTSTRAP: VAULT_BOOT }, { fetchFn: fetcher({ fail: ["/workers/routes", "/d1/database"] }), report: a.report }).catch((e) => e);
+  });
+  assert.ok(errA instanceof DeployError);
+  const joinedA = `${a.r.join("\n")}\n${logsA.join("\n")}\n${errA.message}`;
+  for (const v of sensitives) assert.ok(!joinedA.includes(v), `probe failure leaked ${v}`);
+  assert.match(a.r[0], /Workers Routes: Edit/);
+  // No zone for the hostname: the underlying error names the hostname.
+  const b = reports(); let errB;
+  const logsB = await withLog(async () => {
+    errB = await preflightToken({ ...env, OP_VAULT_BOOTSTRAP: VAULT_BOOT }, { fetchFn: fetcher({ zone: "other.net" }), report: b.report }).catch((e) => e);
+  });
+  assert.ok(errB instanceof DeployError);
+  const joinedB = `${b.r.join("\n")}\n${logsB.join("\n")}\n${errB.message}`;
+  for (const v of sensitives) assert.ok(!joinedB.includes(v), `zone failure leaked ${v}`);
+  assert.match(b.r[0], /No Cloudflare zone/);
+});
+
+test("deploy.mjs itself emits no ::add-mask:: (masking belongs outside op run)", () => {
+  const src = readFileSync(new URL("../deploy/deploy.mjs", import.meta.url), "utf8");
+  assert.doesNotMatch(src, /::add-mask::/);
+});
+
+test("infra: sensitive variables, sensitive outputs, sensitive Worker content, bootstrap account_id", () => {
+  const mainTf = readFileSync(new URL("../infra/main.tf", import.meta.url), "utf8");
+  const bootTf = readFileSync(new URL("../infra/bootstrap/main.tf", import.meta.url), "utf8");
+  const block = (src, kind, name) => {
+    const m = src.match(new RegExp(`${kind} "${name}" \\{([^}]*)\\}`));
+    assert.ok(m, `${kind} "${name}" block exists`);
+    return m[1];
+  };
+  for (const name of ["account_id", "hostname", "team_name", "team_domain", "allowed_emails", "zone_id"]) {
+    assert.match(block(mainTf, "variable", name), /sensitive\s*=\s*true/, `variable "${name}" is sensitive`);
+  }
+  for (const name of ["team_domain", "service_token_client_id"]) {
+    assert.match(block(mainTf, "output", name), /sensitive\s*=\s*true/, `output "${name}" is sensitive`);
+  }
+  assert.match(mainTf, /content\s*=\s*sensitive\(/, "Worker content is sensitive(...)");
+  assert.match(block(bootTf, "variable", "account_id"), /sensitive\s*=\s*true/, "bootstrap account_id is sensitive");
+});
+
+test("with-settings masks the vault name in CI before settings output; the action masks OP_VAULT", () => {
+  const ws = readFileSync(new URL("../deploy/with-settings.mjs", import.meta.url), "utf8");
+  assert.match(ws, /GITHUB_ACTIONS/);
+  assert.match(ws, /::add-mask::\$\{vaultName\}/);
+  assert.match(ws, /split\(vaultName\)\.join\("\*\*\*"\)/, "the CI settings source hides the vault name");
+  assert.ok(ws.indexOf("::add-mask::") < ws.indexOf("settings: ${displaySource}"), "the mask is emitted before the settings: line");
+  const actionYml = readFileSync(new URL("../../.github/actions/dashboard/action.yml", import.meta.url), "utf8");
+  assert.match(actionYml, /OP_VAULT:\s*\$\{\{\s*inputs\.op-vault\s*\}\}/);
+  assert.ok(actionYml.includes('"$OP_VAULT"'), "the mask step masks OP_VAULT");
 });
 
 // --- local settings loader (deploy/with-settings.mjs) ---

@@ -68,14 +68,15 @@ runs:
           echo "data=$(cd "$DATA_DIR" && pwd)" >> "$GITHUB_OUTPUT"
         fi
 
-    - name: Keep the hostname and emails out of the log
+    - name: Keep the hostname, emails and vault name out of the log
       if: inputs.cloud == 'true'
       shell: bash
       env:
         HOSTNAME_: ${{ inputs.hostname }}
         EMAILS: ${{ inputs.allowed-emails }}
+        OP_VAULT: ${{ inputs.op-vault }}
       run: |
-        for v in "$HOSTNAME_" ${EMAILS//,/ }; do
+        for v in "$HOSTNAME_" "$OP_VAULT" ${EMAILS//,/ }; do
           [ -n "$v" ] && echo "::add-mask::$v"
         done
         exit 0

@@ -30,7 +30,8 @@ terraform {
 provider "cloudflare" {}
 
 variable "account_id" {
-  type = string
+  type      = string
+  sensitive = true
 }
 
 variable "state_bucket" {
