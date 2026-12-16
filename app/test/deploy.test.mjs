@@ -578,7 +578,7 @@ test("infra: sensitive variables, sensitive outputs, sensitive Worker content, b
   for (const name of ["account_id", "hostname", "team_name", "team_domain", "allowed_emails", "zone_id"]) {
     assert.match(block(mainTf, "variable", name), /sensitive\s*=\s*true/, `variable "${name}" is sensitive`);
   }
-  for (const name of ["team_domain", "service_token_client_id"]) {
+  for (const name of ["team_domain", "access_aud", "d1_database_id", "service_token_client_id"]) {
     assert.match(block(mainTf, "output", name), /sensitive\s*=\s*true/, `output "${name}" is sensitive`);
   }
   assert.match(mainTf, /content\s*=\s*sensitive\(/, "Worker content is sensitive(...)");
@@ -1000,6 +1000,8 @@ test("redact strips c.extraSecrets (longest-first, deduped)", () => {
 
 const SPIKE_CLIENT_ID = "spike-client-id-fake-123";
 const SPIKE_CLIENT_SECRET = "spike-client-secret-fake-456";
+const SPIKE_ACCESS_AUD = "access-aud-fake-789";
+const SPIKE_D1_ID = "d1-database-id-fake-000";
 
 function spikesHarness({ outputs = { service_token_client_id: { value: SPIKE_CLIENT_ID }, service_token_client_secret: { value: SPIKE_CLIENT_SECRET } }, healthPlan = null } = {}) {
   const calls = []; const logs = []; const summaries = []; const health = [];
@@ -1083,6 +1085,77 @@ test("runSpikes: missing service token in tofu output fails clearly and runs no 
     /service token/i);
   assert.ok(!h.calls.some((c) => c.cmd === process.execPath), "no spike child processes ran");
   assert.equal(h.health.length, 0);
+});
+
+test("runSpikes: two-header and single-header both 403 -> redacted DeployError, no spikes", async () => {
+  const outputs = {
+    service_token_client_id: { value: SPIKE_CLIENT_ID },
+    service_token_client_secret: { value: SPIKE_CLIENT_SECRET },
+    access_aud: { value: SPIKE_ACCESS_AUD },
+    d1_database_id: { value: SPIKE_D1_ID },
+  };
+  const body = `blocked id=${SPIKE_CLIENT_ID} secret=${SPIKE_CLIENT_SECRET} host=${STG_HOST} aud=${SPIKE_ACCESS_AUD} d1=${SPIKE_D1_ID}\n  extra   whitespace`;
+  const h = spikesHarness({
+    outputs,
+    healthPlan: () => new Response(body, { status: 403, headers: { "cf-mitigated": "challenge", "content-type": "text/plain; charset=utf-8", server: "cloudflare", location: `https://${STG_HOST}/login` } }),
+  });
+  let caught;
+  await assert.rejects(
+    runSpikes({ env, envName: "stg", exec: h.exec, fetchFn: h.fetchFn, log: h.log, report: h.report, sleep: h.sleep, smokeDelayMs: 5 }),
+    (e) => { caught = e; return e instanceof DeployError; });
+  assert.ok(caught.message.includes("cf-mitigated=challenge"), caught.message);
+  assert.ok(caught.message.includes("***"), `redacted body in: ${caught.message}`);
+  assert.ok(caught.message.includes("two-header:"), caught.message);
+  assert.ok(caught.message.includes("single-header:"), caught.message);
+  for (const v of [SPIKE_CLIENT_ID, SPIKE_CLIENT_SECRET, STG_HOST, SPIKE_ACCESS_AUD, SPIKE_D1_ID]) {
+    assert.ok(!caught.message.includes(v), `error leaked ${v}`);
+    assert.ok(!h.logs.join("\n").includes(v), `logs leaked ${v}`);
+  }
+  assert.ok(!caught.message.includes("access_aud"), caught.message);
+  assert.ok(!caught.message.includes("d1_database_id"), caught.message);
+  assert.match(h.logs.join("\n"), /two-header \/api\/health failed: status=403 .*cf-mitigated=challenge/);
+  assert.match(h.logs.join("\n"), /single-header \/api\/health failed: status=403/);
+  assert.equal(h.health.length, 2);
+  assert.equal(h.health[0].init.headers["CF-Access-Client-Id"], SPIKE_CLIENT_ID);
+  assert.deepEqual(JSON.parse(h.health[1].init.headers.Authorization), { "cf-access-client-id": SPIKE_CLIENT_ID, "cf-access-client-secret": SPIKE_CLIENT_SECRET });
+  assert.ok(!h.calls.some((c) => c.cmd === process.execPath), "no spike child processes ran");
+});
+
+test("runSpikes: two-header 403 then single-header Authorization 200 -> S2/S1/S4 all --single-header, mismatch noted", async () => {
+  const outputs = {
+    service_token_client_id: { value: SPIKE_CLIENT_ID },
+    service_token_client_secret: { value: SPIKE_CLIENT_SECRET },
+    access_aud: { value: SPIKE_ACCESS_AUD },
+    d1_database_id: { value: SPIKE_D1_ID },
+  };
+  const h = spikesHarness({
+    outputs,
+    healthPlan: (n) => n === 1
+      ? new Response(`challenge id=${SPIKE_CLIENT_ID} at https://${STG_HOST}`, { status: 403, headers: { "cf-mitigated": "challenge", "content-type": "text/plain; charset=utf-8" } })
+      : new Response(JSON.stringify({ ok: true, schema_version: 1 }), { status: 200, headers: { "content-type": "application/json" } }),
+  });
+  const r = await runSpikes({ env, envName: "stg", exec: h.exec, fetchFn: h.fetchFn, log: h.log, report: h.report, sleep: h.sleep, smokeDelayMs: 5 });
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.spikes, ["S2", "S1", "S4"]);
+  const joinedLogs = h.logs.join("\n");
+  assert.match(joinedLogs, /two-header \/api\/health failed: status=403 .*cf-mitigated=challenge/);
+  assert.match(joinedLogs, /single-header Authorization JSON .*200/);
+  assert.match(joinedLogs, /read_service_tokens_from_header = "Authorization"/);
+  assert.equal(h.health.length, 2);
+  assert.deepEqual(JSON.parse(h.health[1].init.headers.Authorization), { "cf-access-client-id": SPIKE_CLIENT_ID, "cf-access-client-secret": SPIKE_CLIENT_SECRET });
+  const spikeCalls = h.calls.filter((c) => c.cmd === process.execPath);
+  assert.deepEqual(spikeCalls.map((c) => c.args), [
+    ["scripts/spike_verify.mjs", "--url", `https://${STG_HOST}`, "--mode", "s2", "--iterations", "20", "--rows", "50", "--single-header"],
+    ["scripts/spike_verify.mjs", "--url", `https://${STG_HOST}`, "--mode", "s1", "--iterations", "100", "--single-header"],
+    ["scripts/spike_verify.mjs", "--url", `https://${STG_HOST}`, "--mode", "s1", "--iterations", "5", "--single-header"],
+  ]);
+  assert.equal(h.summaries.length, 1);
+  assert.match(h.summaries[0].md, /two-header mismatch/);
+  assert.match(h.summaries[0].md, /single-header Authorization/);
+  const joined = `${joinedLogs}\n${h.summaries.map((s) => s.md).join("\n")}\n${JSON.stringify(r)}`;
+  for (const v of [SPIKE_CLIENT_ID, SPIKE_CLIENT_SECRET, STG_HOST, SPIKE_ACCESS_AUD, SPIKE_D1_ID]) {
+    assert.ok(!joined.includes(v), `runSpikes leaked ${v}`);
+  }
 });
 
 test("workflows: env/spikes inputs, stg guard, hostname-stg masking, spikes and migrate tasks", () => {
