@@ -314,11 +314,13 @@ output "team_domain" {
 }
 
 output "access_aud" {
-  value = cloudflare_zero_trust_access_application.dashboard.aud
+  value     = cloudflare_zero_trust_access_application.dashboard.aud
+  sensitive = true
 }
 
 output "d1_database_id" {
-  value = cloudflare_d1_database.data.id
+  value     = cloudflare_d1_database.data.id
+  sensitive = true
 }
 
 output "d1_database_name" {

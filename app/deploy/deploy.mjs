@@ -556,6 +556,29 @@ export async function migrateD1({ env, envName = "prd", exec = defaultExec, fetc
 }
 
 /**
+ * Redacted one-line diagnostic for a failed spike health probe: status and a
+ * few safe headers (`server`, `cf-mitigated`, `content-type`, `location`),
+ * plus whitespace-collapsed first 200 chars of the body, all passed through
+ * `redact(..., c)` so echoed credentials, hostnames or ids never leak.
+ */
+export function formatResponseDiag(res, text, c) {
+  const header = (name) => {
+    try {
+      const h = res?.headers;
+      if (!h) return "";
+      if (typeof h.get === "function") return h.get(name) || "";
+      const key = Object.keys(h).find((k) => k.toLowerCase() === name);
+      return key ? String(h[key] ?? "") : "";
+    } catch {
+      return "";
+    }
+  };
+  const snippet = String(text ?? "").slice(0, 200).replace(/\s+/g, " ").trim();
+  const raw = `status=${res?.status ?? "(none)"} server=${header("server")} cf-mitigated=${header("cf-mitigated")} content-type=${header("content-type")} location=${header("location")} body=${snippet}`;
+  return redact(raw, c);
+}
+
+/**
  * Staging-only verification spikes (S1/S2/S4). Reads the Access service
  * token from the stg OpenTofu outputs (captured, never logged), verifies the
  * authenticated /api/health endpoint, then runs scripts/spike_verify.mjs
@@ -587,31 +610,62 @@ export async function runSpikes({ env, envName = "stg", exec = defaultExec, fetc
   const clientId = outputs.service_token_client_id?.value;
   const clientSecret = outputs.service_token_client_secret?.value;
   if (!clientId || !clientSecret) throw new DeployError(redact("No service token in the stg OpenTofu outputs (service_token_client_id / service_token_client_secret missing). Run apply for stg first.", c));
-  c.extraSecrets = [clientId, clientSecret].filter((v) => typeof v === "string" && v);
+  c.extraSecrets = [clientId, clientSecret, outputs.access_aud?.value, outputs.d1_database_id?.value].filter((v) => typeof v === "string" && v);
   c.clientId = clientId;
   c.clientSecret = clientSecret;
 
   // Authenticated health check, with the same transient TLS retry as the smoke test.
-  let health;
-  try {
-    health = await fetchWithTransientRetry(fetchFn, `https://${c.host}/api/health`,
-      { headers: { "CF-Access-Client-Id": clientId, "CF-Access-Client-Secret": clientSecret } },
-      { retries: smokeRetries, delayMs: smokeDelayMs, sleep, log: (m) => log(redact(m, c)) });
-  } catch (e) {
-    throw new DeployError(redact(`Authenticated /api/health check failed: ${String(e?.message || e)}`, c));
+  // Read the body as text first so it can be JSON-parsed on success or logged
+  // (redacted) on failure; fall back to json() only for mocks without text().
+  const tryHealth = async (headers) => {
+    let res;
+    try {
+      res = await fetchWithTransientRetry(fetchFn, `https://${c.host}/api/health`,
+        { headers },
+        { retries: smokeRetries, delayMs: smokeDelayMs, sleep, log: (m) => log(redact(m, c)) });
+    } catch (e) {
+      const diag = formatResponseDiag(null, String(e?.message || e), c);
+      return { ok: false, diag, body: {}, schemaVersion: NaN, res: null, text: String(e?.message || e) };
+    }
+    let text = "";
+    let body = {};
+    if (res && typeof res.text === "function") {
+      try { text = await res.text(); } catch { text = ""; }
+      try { body = text ? JSON.parse(text) : {}; } catch { body = {}; }
+    } else if (res && typeof res.json === "function") {
+      try { body = await res.json(); text = typeof body === "string" ? body : JSON.stringify(body ?? ""); } catch { body = {}; text = ""; }
+    }
+    const schemaVersion = Number(body?.schema_version);
+    const diag = formatResponseDiag(res, text, c);
+    return { ok: Boolean(res) && res.status === 200 && body?.ok === true && schemaVersion >= 1, diag, body, schemaVersion, res, text };
+  };
+
+  const twoHeader = await tryHealth({ "CF-Access-Client-Id": clientId, "CF-Access-Client-Secret": clientSecret });
+  let schemaVersion;
+  let singleHeader = false;
+  let twoHeaderDiag = "";
+  if (twoHeader.ok) {
+    schemaVersion = twoHeader.schemaVersion;
+    log(redact(`ok: authenticated /api/health returned 200 (schema_version ${schemaVersion})`, c));
+  } else {
+    twoHeaderDiag = twoHeader.diag;
+    log(redact(`two-header /api/health failed: ${twoHeaderDiag}`, c));
+    const single = await tryHealth({ Authorization: JSON.stringify({ "cf-access-client-id": clientId, "cf-access-client-secret": clientSecret }) });
+    if (!single.ok) {
+      const diag2 = single.diag;
+      log(redact(`single-header /api/health failed: ${diag2}`, c));
+      throw new DeployError(redact(`Authenticated /api/health failed (two-header: ${twoHeaderDiag}; single-header: ${diag2}).`, c));
+    }
+    schemaVersion = single.schemaVersion;
+    singleHeader = true;
+    log(redact(`ok: single-header Authorization JSON /api/health returned 200 (schema_version ${schemaVersion}) after two-header failed (two-header mismatch); confirming read_service_tokens_from_header = "Authorization" behavior`, c));
   }
-  let healthBody = {};
-  try { healthBody = await health.json(); } catch { healthBody = {}; }
-  const schemaVersion = Number(healthBody?.schema_version);
-  if (!health || health.status !== 200 || healthBody?.ok !== true || !(schemaVersion >= 1)) {
-    throw new DeployError(redact(`Authenticated /api/health check failed: HTTP ${health?.status ?? "(none)"} (expected 200 with ok=true and schema_version >= 1).`, c));
-  }
-  log(redact(`ok: authenticated /api/health returned 200 (schema_version ${schemaVersion})`, c));
 
   const baseUrl = `https://${c.host}`;
+  const singleHeaderFlag = singleHeader ? ["--single-header"] : [];
   const spikeRuns = [
-    { name: "S2", args: ["scripts/spike_verify.mjs", "--url", baseUrl, "--mode", "s2", "--iterations", "20", "--rows", "50"] },
-    { name: "S1", args: ["scripts/spike_verify.mjs", "--url", baseUrl, "--mode", "s1", "--iterations", "100"] },
+    { name: "S2", args: ["scripts/spike_verify.mjs", "--url", baseUrl, "--mode", "s2", "--iterations", "20", "--rows", "50", ...singleHeaderFlag] },
+    { name: "S1", args: ["scripts/spike_verify.mjs", "--url", baseUrl, "--mode", "s1", "--iterations", "100", ...singleHeaderFlag] },
     { name: "S4", args: ["scripts/spike_verify.mjs", "--url", baseUrl, "--mode", "s1", "--iterations", "5", "--single-header"] },
   ];
   const results = [];
@@ -625,6 +679,7 @@ export async function runSpikes({ env, envName = "stg", exec = defaultExec, fetc
     "### Staging spikes (S1 / S2 / S4)",
     "",
     `- Authenticated \`/api/health\`: ok (schema_version ${schemaVersion})`,
+    ...(singleHeader ? [`- Auth mode: two-header failed (${twoHeaderDiag}) while single-header Authorization JSON succeeded (two-header mismatch; confirming read_service_tokens_from_header = "Authorization"); spikes ran with --single-header.`] : []),
     ...results.map((r) => `- ${r.name}: passed${r.tail ? ` — ${r.tail}` : ""}`),
     "",
     "Spikes write synthetic events and are allowed on stg only.",
