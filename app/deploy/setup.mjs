@@ -18,7 +18,7 @@ import { tmpdir } from "node:os";
 import { createInterface } from "node:readline";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { DeployError, OP_ITEMS, VALUE_RULES, defaultExec, findZone, getVaultSnapshot, makeApi } from "./deploy.mjs";
+import { DeployError, OP_ITEMS, VALUE_RULES, defaultExec, findZone, getVaultSnapshot, makeApi, redact } from "./deploy.mjs";
 import { parseDotenv } from "./with-settings.mjs";
 
 export { OP_ITEMS, VALUE_RULES, findZone, getVaultSnapshot, makeApi, defaultExec };
@@ -28,6 +28,8 @@ const APP = join(dirname(fileURLToPath(import.meta.url)), "..");
 export const TOKEN_ITEM = OP_ITEMS.CLOUDFLARE_API_TOKEN;
 export const SETTINGS_ITEM = OP_ITEMS.CLOUDFLARE_HOSTNAME;
 export const TFE_ITEM = OP_ITEMS.TF_ENCRYPTION;
+export const EXPORT_TOKEN_ENVS = ["prd", "stg"];
+export const EXPORT_TOKEN_ITEMS = Object.fromEntries(EXPORT_TOKEN_ENVS.map((envName) => [envName, OP_ITEMS[`CLOUDFLARE_D1_EXPORT_TOKEN_${envName.toUpperCase()}`]]));
 export const LEGACY_ITEM = "ai-job-search";
 export const DEFAULT_VAULT = "ai-job-search-bootstrap";
 const NAMES = ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_HOSTNAME", "CLOUDFLARE_ACCESS_ALLOWED_EMAILS"];
@@ -285,6 +287,66 @@ export function ghSecretSet(name, repo, value, exec = defaultExec) {
   return assertOk(exec("gh", ["secret", "set", name, "-R", repo], { capture: true, captureStderr: true, input: String(value) }), "gh secret set");
 }
 
+/**
+ * Pick the D1 permission group for an export-only token: a read-flavoured D1
+ * group when one exists, otherwise any D1 group. Ties break by name, then id,
+ * so the choice is deterministic. Null when the account has no D1 group.
+ */
+export function pickD1PermissionGroup(groups) {
+  const named = (g) => String(g?.name || g?.label || "");
+  const d1 = (Array.isArray(groups) ? groups : []).filter((g) => g && g.id && /d1/i.test(named(g)));
+  if (!d1.length) return null;
+  const read = d1.filter((g) => /read/i.test(named(g)));
+  const pool = read.length ? read : d1;
+  return [...pool].sort((a, b) => {
+    const an = named(a), bn = named(b);
+    if (an !== bn) return an < bn ? -1 : 1;
+    return String(a.id) < String(b.id) ? -1 : String(a.id) > String(b.id) ? 1 : 0;
+  })[0];
+}
+
+/**
+ * Mint one environment's export-only D1 token through the Cloudflare API and
+ * return {value, validFrom}; the value is returned once here and never logged.
+ * Failures are wrapped so the error names the fix: grant the deploy token
+ * Account API Tokens Write, or create the token in the dashboard and paste its
+ * credential into the item.
+ */
+export async function mintD1ExportToken(envName, { api, accountId } = {}) {
+  const name = EXPORT_TOKEN_ITEMS[envName];
+  if (!name) throw new DeployError(`unknown environment ${envName} for the D1 export token`);
+  const fail = (detail) => new DeployError(
+    `Could not mint the ${envName} D1 export token (${name}): creation needs Account API Tokens Write on the deploy token. `
+    + `Grant it in the token's policies (same value), or create the token in the dashboard, paste its credential into the item, and re-run setup.`
+    + (detail ? ` Cloudflare said: ${redact(String(detail), { account: accountId })}` : ""));
+  let group = null;
+  let created;
+  try {
+    const groups = await api(`/accounts/${accountId}/tokens/permission_groups?per_page=100`);
+    group = pickD1PermissionGroup(groups);
+    if (group) {
+      created = await api(`/accounts/${accountId}/tokens`, {
+        method: "POST",
+        body: {
+          name,
+          policies: [{
+            effect: "allow",
+            permission_groups: [{ id: group.id }],
+            resources: { [`com.cloudflare.api.account.${accountId}`]: "*" },
+          }],
+        },
+      });
+    }
+  } catch (e) {
+    throw fail(e?.message || e);
+  }
+  if (!group) throw fail("no D1 permission group found for this account");
+  const value = created?.value;
+  if (!value) throw fail("the create response carried no token value");
+  const stamp = created.created_on || created.created_at || "";
+  return { value: String(value), validFrom: stamp ? String(stamp).slice(0, 10) : null };
+}
+
 function deleteQuietly(exec, cmd, args) {
   try { assertOk(exec(cmd, args, { capture: true, captureStderr: true }), cmd); } catch { /* deleting an absent setting is fine */ }
 }
@@ -508,6 +570,46 @@ export async function runSetup(opts = {}) {
     expires = verify.expires_on ? String(verify.expires_on).slice(0, 10) : "-";
   }
 
+  // One export-only D1 token per environment, minted when missing: a
+  // 1Password API Credential item in 1password mode, a GitHub secret in env
+  // mode. Minted values go straight to their store and are never logged.
+  const ensureExportToken = async (envName, ghSecretNames = new Set()) => {
+    const varName = `CLOUDFLARE_D1_EXPORT_TOKEN_${envName.toUpperCase()}`;
+    const itemName = EXPORT_TOKEN_ITEMS[envName];
+    if (source === "1password") {
+      if (existsItem(itemName)) {
+        log(`Keeping the 1Password item ${itemName} (already exists).`);
+        return;
+      }
+      await step(`mint D1 export token ${itemName}`, async () => {
+        const minted = await mintD1ExportToken(envName, { api: makeApi({ CLOUDFLARE_API_TOKEN: token }, fetchFn), accountId: zoneAccount });
+        createOpItem(vault, {
+          title: itemName, category: "API_CREDENTIAL",
+          fields: [
+            { id: "credential", label: "credential", type: "CONCEALED", value: minted.value },
+            { id: "hostname", label: "hostname", type: "STRING", value: "api.cloudflare.com" },
+            ...(minted.validFrom ? [{ id: "validFrom", label: "valid from", type: "DATE", value: minted.validFrom }] : []),
+          ],
+        }, { exec, log, dryRun, writeFile, removeFile, tmpDir });
+        rememberItem(itemName, "API_CREDENTIAL");
+      });
+      return;
+    }
+    const supplied = env[varName] || dotenv?.[varName];
+    if (supplied) {
+      await step(`gh secret set ${varName}`, () => ghSecretSet(varName, repo, supplied, exec));
+      return;
+    }
+    if (ghSecretNames.has(varName)) {
+      log(`Keeping the GitHub secret ${varName} (already set).`);
+      return;
+    }
+    await step(`mint D1 export token ${itemName} + gh secret set ${varName}`, async () => {
+      const minted = await mintD1ExportToken(envName, { api: makeApi({ CLOUDFLARE_API_TOKEN: token }, fetchFn), accountId: zoneAccount });
+      ghSecretSet(varName, repo, minted.value, exec);
+    });
+  };
+
   if (source === "1password") {
     if (!existsItem(TFE_ITEM)) {
       let tfe = envTfe;
@@ -525,6 +627,7 @@ export async function runSetup(opts = {}) {
       }, { exec, log, dryRun, writeFile, removeFile, tmpDir });
       rememberItem(TFE_ITEM, "PASSWORD");
     }
+    for (const envName of EXPORT_TOKEN_ENVS) await ensureExportToken(envName);
     if (tokenFromItem) {
       const args = [];
       if (validFrom !== "-") args.push(`validFrom=${validFrom}`);
@@ -597,6 +700,17 @@ export async function runSetup(opts = {}) {
       step("gh secret set TF_ENCRYPTION + app/.env", () => ghSecretSet("TF_ENCRYPTION", repo, tfe, exec));
       setEnvLocal("TF_ENCRYPTION", `'${tfe}'`, fsDeps);
     }
+    let ghSecretNames = new Set();
+    if (!dryRun && EXPORT_TOKEN_ENVS.some((envName) => {
+      const varName = `CLOUDFLARE_D1_EXPORT_TOKEN_${envName.toUpperCase()}`;
+      return !env[varName] && !dotenv?.[varName];
+    })) {
+      try {
+        const out = outText(assertOk(exec("gh", ["secret", "list", "-R", repo, "--json", "name", "--jq", ".[].name"], { capture: true, captureStderr: true }), "gh secret list"));
+        ghSecretNames = new Set(out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean));
+      } catch { /* no readable secret list: mint below */ }
+    }
+    for (const envName of EXPORT_TOKEN_ENVS) await ensureExportToken(envName, ghSecretNames);
     step("gh secret set CLOUDFLARE_API_TOKEN/CLOUDFLARE_HOSTNAME/CLOUDFLARE_ACCESS_ALLOWED_EMAILS", () => {
       ghSecretSet("CLOUDFLARE_API_TOKEN", repo, token, exec);
       ghSecretSet("CLOUDFLARE_HOSTNAME", repo, hostname, exec);

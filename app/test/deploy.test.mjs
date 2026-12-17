@@ -101,15 +101,23 @@ test("preflight with --env stg probes the stg hostname's zone", async () => {
   assert.throws(() => preflightNames({ ...env, CLOUDFLARE_HOSTNAME_STG: "bad host" }, bad.report, "stg"), /CLOUDFLARE_HOSTNAME_STG/);
 });
 
-test("CLOUDFLARE_D1_EXPORT_TOKEN is forwarded to OpenTofu when set and omitted when unset", async () => {
-  const unset = harness();
-  await run(base(unset));
-  assert.equal(tofuCmds(unset).at(-1).env.TF_VAR_d1_export_token, undefined);
+test("per-environment D1 export tokens forward only to their own env; the legacy shared variable forwards nothing", async () => {
+  const forwardedFor = async (extraEnv, envName) => {
+    const h = harness();
+    await run(base(h, { env: { ...env, ...extraEnv }, envName }));
+    return tofuCmds(h).at(-1).env.TF_VAR_d1_export_token;
+  };
+  assert.equal(await forwardedFor({}, "prd"), undefined, "unset forwards nothing");
+  assert.equal(await forwardedFor({ CLOUDFLARE_D1_EXPORT_TOKEN_PRD: "export-prd-fake" }, "prd"), "export-prd-fake");
+  assert.equal(await forwardedFor({ CLOUDFLARE_D1_EXPORT_TOKEN_STG: "export-stg-fake" }, "stg"), "export-stg-fake");
+  assert.equal(await forwardedFor({ CLOUDFLARE_D1_EXPORT_TOKEN_STG: "export-stg-fake" }, "prd"), undefined, "the stg token never forwards to prd");
+  assert.equal(await forwardedFor({ CLOUDFLARE_D1_EXPORT_TOKEN_PRD: "export-prd-fake" }, "stg"), undefined, "the prd token never forwards to stg");
+  assert.equal(await forwardedFor({ CLOUDFLARE_D1_EXPORT_TOKEN: "export-legacy-fake" }, "prd"), undefined, "the legacy shared variable is ignored");
+  assert.equal(await forwardedFor({ CLOUDFLARE_D1_EXPORT_TOKEN: "export-legacy-fake" }, "stg"), undefined, "the legacy shared variable is ignored for stg too");
 
   const set = harness(); const logs = [];
-  await run(base(set, { env: { ...env, CLOUDFLARE_D1_EXPORT_TOKEN: "export-token-value-123" }, log: (m) => logs.push(m) }));
-  assert.equal(tofuCmds(set).at(-1).env.TF_VAR_d1_export_token, "export-token-value-123");
-  assert.ok(!logs.join("\n").includes("export-token-value-123"), "the export token is never logged");
+  await run(base(set, { env: { ...env, CLOUDFLARE_D1_EXPORT_TOKEN_PRD: "export-prd-fake" }, log: (m) => logs.push(m) }));
+  assert.ok(!logs.join("\n").includes("export-prd-fake"), "the export token is never logged");
 });
 
 test("parseArgs: defaults to prd, accepts stg (both forms), rejects anything else", () => {
