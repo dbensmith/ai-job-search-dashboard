@@ -1284,3 +1284,36 @@ test("workflows: env/spikes inputs, stg guard, hostname-stg masking, spikes and 
   assert.match(miseToml, /\[tasks\.migrate-stg\][\s\S]*?--migrate --env stg/);
   assert.match(miseToml, /\[tasks\.spikes-stg\][\s\S]*?--spikes --env stg/);
 });
+
+test("bootstrap workflow: manual dispatch only, read-only, 1Password setup then preflight", () => {
+  const wf = readFileSync(new URL("../../.github/workflows/bootstrap-dashboard.yml", import.meta.url), "utf8");
+  assert.match(wf, /^name: Bootstrap dashboard tokens$/m);
+  const triggers = wf.slice(wf.indexOf("\non:\n"), wf.indexOf("\npermissions:\n"));
+  assert.ok(triggers.includes("workflow_dispatch:"), "manual dispatch trigger present");
+  assert.doesNotMatch(triggers, /^\s*push:/m, "no push trigger");
+  assert.doesNotMatch(triggers, /^\s*pull_request:/m, "no pull request trigger");
+  assert.match(wf, /\n {6}vault:\n/);
+  assert.match(wf, /\n {6}hostname:\n/);
+  const perms = wf.slice(wf.indexOf("\npermissions:\n") + 1, wf.indexOf("\nconcurrency:\n"));
+  assert.equal(perms.trim(), "permissions:\n  contents: read", "top-level permissions are contents: read only");
+  assert.ok(wf.includes("group: bootstrap-dashboard") && wf.includes("cancel-in-progress: false"), "bootstrap runs never overlap or cancel");
+  assert.match(wf, /runs-on: ubuntu-26\.04/);
+  assert.match(wf, /timeout-minutes: 15/);
+  assert.ok(wf.includes("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"), "pinned checkout action");
+  assert.ok(wf.includes("persist-credentials: false"), "checkout does not persist credentials");
+  assert.ok(wf.includes("jdx/mise-action@90f833d396d0cc3674b631d2d225e306476c303a"), "pinned mise action");
+  assert.ok(wf.includes("working_directory: ./app") && wf.includes("persist_github_token: false"));
+  assert.ok(wf.includes("OP_VAULT: ${{ inputs.vault || vars.OP_VAULT_BOOTSTRAP }}") && wf.includes('"$OP_VAULT"'), "vault name is masked");
+  assert.ok(wf.includes("OP_VAULT_BOOTSTRAP: ${{ inputs.vault || vars.OP_VAULT_BOOTSTRAP }}"), "vault comes from the input or the repository variable, not a literal");
+  assert.ok(wf.includes("OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}"), "service account token comes from secrets, not a literal");
+  assert.ok(wf.includes("GH_TOKEN: ${{ github.token }}"));
+  assert.ok(wf.includes("BOOTSTRAP_HOSTNAME: ${{ inputs.hostname }}"));
+  assert.ok(wf.includes("node deploy/setup.mjs --source 1password"), "bootstrap runs setup.mjs in 1Password mode only");
+  assert.ok(wf.includes('--vault "$OP_VAULT_BOOTSTRAP"'));
+  assert.ok(wf.includes("--keep-service-account"), "a re-run keeps the existing CI service account");
+  assert.ok(wf.includes('args+=(--hostname "$BOOTSTRAP_HOSTNAME")'), "hostname is passed only when supplied");
+  const setupLine = wf.split("\n").find((l) => l.includes("node deploy/setup.mjs"));
+  assert.ok(setupLine && !setupLine.includes("${{"), "no expression interpolation inside the setup script");
+  assert.ok(wf.includes("working-directory: app"), "bootstrap and preflight run from app/");
+  assert.ok(wf.includes("mise run preflight"), "preflight proves the vault references resolve");
+});
