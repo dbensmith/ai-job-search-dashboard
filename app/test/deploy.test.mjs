@@ -1286,7 +1286,7 @@ test("workflows: env/spikes inputs, stg guard, hostname-stg masking, spikes and 
 });
 
 test("bootstrap workflow: manual dispatch only, read-only, 1Password setup then preflight", () => {
-  const wf = readFileSync(new URL("../../.github/workflows/bootstrap-dashboard.yml", import.meta.url), "utf8");
+  const wf = readFileSync(new URL("../../.github/workflows/bootstrap-dashboard.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
   assert.match(wf, /^name: Bootstrap dashboard tokens$/m);
   const triggers = wf.slice(wf.indexOf("\non:\n"), wf.indexOf("\npermissions:\n"));
   assert.ok(triggers.includes("workflow_dispatch:"), "manual dispatch trigger present");
@@ -1303,6 +1303,8 @@ test("bootstrap workflow: manual dispatch only, read-only, 1Password setup then 
   assert.ok(wf.includes("persist-credentials: false"), "checkout does not persist credentials");
   assert.ok(wf.includes("jdx/mise-action@90f833d396d0cc3674b631d2d225e306476c303a"), "pinned mise action");
   assert.ok(wf.includes("working_directory: ./app") && wf.includes("persist_github_token: false"));
+  const miseStep = wf.slice(wf.indexOf("jdx/mise-action@"), wf.indexOf("- name: Keep the vault name out of the log"));
+  assert.ok(miseStep.includes("MISE_IGNORED_CONFIG_PATHS: ${{ github.workspace }}/mise.local.toml"), "mise step ignores a developer's root mise.local.toml, as the composite action does");
   assert.ok(wf.includes("OP_VAULT: ${{ inputs.vault || vars.OP_VAULT_BOOTSTRAP }}") && wf.includes('"$OP_VAULT"'), "vault name is masked");
   assert.ok(wf.includes("OP_VAULT_BOOTSTRAP: ${{ inputs.vault || vars.OP_VAULT_BOOTSTRAP }}"), "vault comes from the input or the repository variable, not a literal");
   assert.ok(wf.includes("OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}"), "service account token comes from secrets, not a literal");
