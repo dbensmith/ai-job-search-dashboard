@@ -277,18 +277,23 @@ resource "cloudflare_workers_script" "dashboard" {
   )
 }
 
-# The daily backup Workflow (04:00 UTC). Runs the D1BackupWorkflow class from
-# the dashboard script; the class exports a SQL dump to the backups bucket.
+# The daily backup Workflow. Runs the D1BackupWorkflow class from the
+# dashboard script; the class exports a SQL dump to the backups bucket.
+# No schedule here: Workflow scheduled triggers require a paid plan, so the
+# Worker cron trigger below starts an instance daily instead (04:00 UTC).
 resource "cloudflare_workflow" "d1_backup" {
   count         = local.backups_enabled ? 1 : 0
   account_id    = var.account_id
   workflow_name = "job-search-d1-backup-${var.env}"
   script_name   = cloudflare_workers_script.dashboard.script_name
   class_name    = "D1BackupWorkflow"
+}
 
-  schedules = [{
-    cron = "0 4 * * *"
-  }]
+resource "cloudflare_workers_cron_trigger" "d1_backup" {
+  count       = local.backups_enabled ? 1 : 0
+  account_id  = var.account_id
+  script_name = cloudflare_workers_script.dashboard.script_name
+  schedules   = [{ cron = "0 4 * * *" }]
 }
 
 # Only reachable on the custom domain, which sits behind Access: no workers.dev URL and no preview URLs.

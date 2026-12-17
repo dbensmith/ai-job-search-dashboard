@@ -89,9 +89,9 @@ Every apply now runs the D1 migrations automatically, right after `tofu apply` a
 
 ### Daily D1 backups (prd)
 
-In `prd` (or wherever `enable_backups` is true) OpenTofu also creates the `job-search-backups-prd` R2 bucket with a 30-day lifecycle on `backups/` objects, and the scheduled Workflow `job-search-d1-backup-prd` (cron `0 4 * * *`, 04:00 UTC). Each run exports the D1 database through the Cloudflare API, stores the SQL dump at `backups/YYYY-MM-DD.sql` with its SHA-256 in the object metadata, and records the result where `GET /api/backup-status` reads it.
+In `prd` (or wherever `enable_backups` is true) OpenTofu also creates the `job-search-backups-prd` R2 bucket with a 30-day lifecycle on `backups/` objects, and the Workflow `job-search-d1-backup-prd`. A Worker cron trigger (cron `0 4 * * *`, 04:00 UTC) starts a Workflow instance daily; the Workflow itself carries no schedule because Workflow scheduled triggers require a paid plan. Each run exports the D1 database through the Cloudflare API, stores the SQL dump at `backups/YYYY-MM-DD.sql` with its SHA-256 in the object metadata, and records the result where `GET /api/backup-status` reads it.
 
-The Workflow needs an **export-only** Cloudflare API token (D1 database export/read for the account; no edit, no other products). Store it as the optional secret `CLOUDFLARE_D1_EXPORT_TOKEN` (a GitHub secret in CI, or the API Credential item `ai-job-search-cloudflare-d1-export-token` in the bootstrap vault in `OP_VAULT_BOOTSTRAP` mode — add its line to `app/1password.env` when you create the item); `deploy.mjs` forwards it to OpenTofu as `TF_VAR_d1_export_token` and never logs it. When it is unset the bucket, lifecycle and Workflow are still created, but the Worker has no `CF_D1_EXPORT_TOKEN` binding and each scheduled run fails loudly until the token is set and the stack is re-applied. Off-site copying of the dumps (TrueNAS Cloud Sync) is documented in [docs/records.md](../docs/records.md).
+The Workflow needs an **export-only** Cloudflare API token (D1 database export/read for the account; no edit, no other products). Store it as the optional secret `CLOUDFLARE_D1_EXPORT_TOKEN` (a GitHub secret in CI, or the API Credential item `ai-job-search-cloudflare-d1-export-token` in the bootstrap vault in `OP_VAULT_BOOTSTRAP` mode — add its line to `app/1password.env` when you create the item); `deploy.mjs` forwards it to OpenTofu as `TF_VAR_d1_export_token` and never logs it. When it is unset the bucket, lifecycle and Workflow are still created, but the Worker has no `CF_D1_EXPORT_TOKEN` binding and each daily run fails loudly until the token is set and the stack is re-applied. Off-site copying of the dumps (TrueNAS Cloud Sync) is documented in [docs/records.md](../docs/records.md).
 
 ## Which scenario am I in?
 
@@ -136,7 +136,7 @@ You may narrow the token to your one account and the one zone on the same screen
 | R2 bucket for OpenTofu state | OpenTofu bootstrap stack (`infra/bootstrap`), applied only when the bucket is missing; its state then moves into that bucket, and state is locked with a lock file (`use_lockfile`) |
 | The bucket's S3 credentials | derived from the token |
 | D1 records database, R2 files bucket, Access service token | OpenTofu (`infra/main.tf`, provider pinned) |
-| R2 backups bucket (`job-search-backups-prd`), its 30-day lifecycle, and the scheduled daily D1 backup Workflow (`job-search-d1-backup-prd`) | OpenTofu (`infra/main.tf`, prd by default; `enable_backups` overrides) |
+| R2 backups bucket (`job-search-backups-prd`), its 30-day lifecycle, the daily D1 backup Workflow (`job-search-d1-backup-prd`), and the Worker cron trigger (`0 4 * * *`) that starts it | OpenTofu (`infra/main.tf`, prd by default; `enable_backups` overrides) |
 | Zero Trust team (if none), Access policies and application, the Worker with `app/web` assets, its custom domain | OpenTofu (`infra/main.tf`, provider pinned) |
 | `site/` (the public demo and PR preview) | `python tools/build_report.py` |
 
