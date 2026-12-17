@@ -550,6 +550,7 @@ export async function runSetup(opts = {}) {
 
   let token = env.CLOUDFLARE_API_TOKEN || null;
   let tokenFromItem = false;
+  let existingSettings = null;
 
   if (source === "1password") {
     if (adopt && adopt !== TOKEN_ITEM && !dryRun) {
@@ -559,11 +560,13 @@ export async function runSetup(opts = {}) {
       step(`adopt ${adopt} as ${TOKEN_ITEM}`, () => assertOk(exec("op", ["item", "edit", adopt, "--vault", vault, "--title", TOKEN_ITEM], { capture: true, captureStderr: true }), "op item edit"));
       existingItems = existingItems.map((it) => (it && typeof it === "object" && (it.title === adopt || it.id === adopt) ? { ...it, title: TOKEN_ITEM } : it));
     }
-    if (!dryRun && (!token || !hostname || !emails)) {
+    const settingsExists = existsItem(SETTINGS_ITEM);
+    if (!dryRun && (!token || !hostname || !emails || settingsExists)) {
       const existing = getExistingValues({
         vault, items: existingItems, exec, source, writeFile, removeFile, tmpDir, log,
-        needToken: !token, needHostname: !hostname, needEmails: !emails, needTfe: false,
+        needToken: !token, needHostname: !hostname || settingsExists, needEmails: !emails || settingsExists, needTfe: false,
       });
+      if (settingsExists) existingSettings = { hostname: existing.hostname, emails: existing.emails };
       if (!hostname && existing.hostname) hostname = existing.hostname;
       if (!emails && existing.emails) emails = existing.emails;
       if (!token && existing.token) { token = existing.token; tokenFromItem = true; }
@@ -724,17 +727,24 @@ export async function runSetup(opts = {}) {
       rememberItem(TOKEN_ITEM, "API_CREDENTIAL");
     }
     if (expires === "-") log("note: the Cloudflare token never expires; consider a token with an expiry date.");
-    if (existsItem(SETTINGS_ITEM)) {
-      step(`archive existing ${SETTINGS_ITEM}`, () => assertOk(exec("op", ["item", "delete", SETTINGS_ITEM, "--vault", vault, "--archive"], { capture: true, captureStderr: true }), "op item delete"));
+    if (existsItem(SETTINGS_ITEM) && existingSettings
+      && existingSettings.hostname != null && existingSettings.emails != null
+      && String(existingSettings.hostname).trim() === String(hostname).trim()
+      && String(existingSettings.emails).trim() === String(emails).trim()) {
+      log(`Keeping the 1Password item ${SETTINGS_ITEM} (values unchanged).`);
+    } else {
+      if (existsItem(SETTINGS_ITEM)) {
+        step(`archive existing ${SETTINGS_ITEM}`, () => assertOk(exec("op", ["item", "delete", SETTINGS_ITEM, "--vault", vault, "--archive"], { capture: true, captureStderr: true }), "op item delete"));
+      }
+      createOpItem(vault, {
+        title: SETTINGS_ITEM, category: "SECURE_NOTE",
+        fields: [
+          { id: "hostname", label: "hostname", type: "CONCEALED", value: hostname },
+          { id: "allowed_emails", label: "allowed_emails", type: "CONCEALED", value: emails },
+        ],
+      }, { exec, log, dryRun, writeFile, removeFile, tmpDir });
+      rememberItem(SETTINGS_ITEM, "SECURE_NOTE");
     }
-    createOpItem(vault, {
-      title: SETTINGS_ITEM, category: "SECURE_NOTE",
-      fields: [
-        { id: "hostname", label: "hostname", type: "CONCEALED", value: hostname },
-        { id: "allowed_emails", label: "allowed_emails", type: "CONCEALED", value: emails },
-      ],
-    }, { exec, log, dryRun, writeFile, removeFile, tmpDir });
-    rememberItem(SETTINGS_ITEM, "SECURE_NOTE");
     for (const envName of EXPORT_TOKEN_ENVS) await ensureExportToken(envName);
 
     if (!keepSa) {

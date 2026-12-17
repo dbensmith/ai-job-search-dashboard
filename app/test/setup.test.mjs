@@ -266,6 +266,96 @@ test("re-run with a missing settings item: token read from its item, dates refre
   } finally { h.cleanup(); }
 });
 
+test("re-run with an unchanged settings item: kept untouched, other steps still run", async () => {
+  const h = makeHarness({
+    snapshot: [
+      { title: TOKEN_ITEM, id: "1", category: "API_CREDENTIAL" },
+      { title: TFE_ITEM, id: "2", category: "PASSWORD" },
+      { title: SETTINGS_ITEM, id: "3", category: "SECURE_NOTE" },
+    ],
+    values: {
+      [`${TOKEN_ITEM}/credential`]: "ITEM-TOKEN",
+      [`${SETTINGS_ITEM}/hostname`]: "dashboard.example.com",
+      [`${SETTINGS_ITEM}/allowed_emails`]: "a@example.com",
+    },
+  });
+  try {
+    const { prompt, calls: promptCalls } = makePrompt();
+    const r = await runSetup(deps(h, {
+      argv: ["--source", "1password", "--vault", "ai-job-search-bootstrap", "--hostname", "dashboard.example.com", "--emails", "a@example.com", "--repo", "owner/repo", "--keep-service-account"],
+      prompt,
+    }));
+    assert.equal(r.tokenFromItem, true);
+    assert.ok(!promptCalls.some((c) => c.kind === "hidden"), "the token is not re-prompted");
+    assert.equal(h.opRunRefs.length, 1);
+    assert.equal(h.opRunRefs[0].lines.length, 3, "token plus settings hostname/emails are read in one batch");
+    assert.ok(!h.calls.some((c) => c.line.includes("op item delete") && c.line.includes(SETTINGS_ITEM)), "the unchanged settings item is not archived");
+    assert.ok(!h.createdItems.some((c) => c.item.title === SETTINGS_ITEM), "the unchanged settings item is not recreated");
+    const keepLine = h.logs.find((m) => m.includes(SETTINGS_ITEM) && /Keeping/.test(m));
+    assert.ok(keepLine, "keeping the settings item is logged");
+    assert.ok(!keepLine.includes("dashboard.example.com") && !keepLine.includes("a@example.com"), "the keep line carries no values");
+    assert.ok(!h.createdItems.some((c) => c.item.title === TOKEN_ITEM || c.item.title === TFE_ITEM), "token and tfe items are kept");
+    assert.deepEqual(h.createdItems.map((c) => c.item.title), [EXPORT_PRD_ITEM, EXPORT_STG_ITEM], "export tokens are still minted and created");
+  } finally { h.cleanup(); }
+});
+
+test("re-run with an unchanged settings item and every value supplied: settings are still read and the item kept", async () => {
+  const h = makeHarness({
+    snapshot: [
+      { title: TOKEN_ITEM, id: "1", category: "API_CREDENTIAL" },
+      { title: TFE_ITEM, id: "2", category: "PASSWORD" },
+      { title: SETTINGS_ITEM, id: "3", category: "SECURE_NOTE" },
+    ],
+    values: {
+      [`${SETTINGS_ITEM}/hostname`]: "dashboard.example.com",
+      [`${SETTINGS_ITEM}/allowed_emails`]: "a@example.com",
+    },
+  });
+  try {
+    const r = await runSetup(deps(h, {
+      argv: ["--source", "1password", "--vault", "ai-job-search-bootstrap", "--hostname", "dashboard.example.com", "--emails", "a@example.com", "--repo", "owner/repo", "--keep-service-account"],
+      env: { CLOUDFLARE_API_TOKEN: "tok" },
+    }));
+    assert.equal(r.tokenFromItem, false);
+    assert.equal(h.opRunRefs.length, 1);
+    assert.equal(h.opRunRefs[0].lines.length, 2, "only the settings fields are read when the token is supplied");
+    assert.ok(h.opRunRefs[0].lines.every((line) => !line.startsWith("BOOTSTRAP_TOKEN=")), "the supplied token is not read back from its item");
+    assert.ok(!h.calls.some((c) => c.line.includes("op item delete") && c.line.includes(SETTINGS_ITEM)), "the unchanged settings item is not archived");
+    assert.ok(!h.createdItems.some((c) => c.item.title === SETTINGS_ITEM), "the unchanged settings item is not recreated");
+    assert.deepEqual(h.createdItems.map((c) => c.item.title), [TOKEN_ITEM, EXPORT_PRD_ITEM, EXPORT_STG_ITEM], "the supplied-token and export-token steps still run");
+  } finally { h.cleanup(); }
+});
+
+test("re-run with a changed settings hostname: settings item is archived and recreated once", async () => {
+  const h = makeHarness({
+    snapshot: [
+      { title: TOKEN_ITEM, id: "1", category: "API_CREDENTIAL" },
+      { title: TFE_ITEM, id: "2", category: "PASSWORD" },
+      { title: SETTINGS_ITEM, id: "3", category: "SECURE_NOTE" },
+    ],
+    values: {
+      [`${TOKEN_ITEM}/credential`]: "ITEM-TOKEN",
+      [`${SETTINGS_ITEM}/hostname`]: "dashboard.example.com",
+      [`${SETTINGS_ITEM}/allowed_emails`]: "a@example.com",
+    },
+  });
+  try {
+    const { prompt } = makePrompt();
+    const r = await runSetup(deps(h, {
+      argv: ["--source", "1password", "--vault", "ai-job-search-bootstrap", "--hostname", "other.example.com", "--emails", "a@example.com", "--repo", "owner/repo", "--keep-service-account"],
+      prompt,
+    }));
+    assert.equal(r.tokenFromItem, true);
+    assert.equal(h.calls.filter((c) => c.line.includes("op item delete") && c.line.includes(SETTINGS_ITEM)).length, 1, "the changed settings item is archived exactly once");
+    const recreated = h.createdItems.filter((c) => c.item.title === SETTINGS_ITEM);
+    assert.equal(recreated.length, 1, "the changed settings item is recreated exactly once");
+    assert.deepEqual(Object.fromEntries(recreated[0].item.fields.map((f) => [f.id, f.value])), {
+      hostname: "other.example.com", allowed_emails: "a@example.com",
+    });
+    assert.ok(!h.logs.some((m) => m.includes(SETTINGS_ITEM) && /Keeping/.test(m)), "a changed settings item is not reported as kept");
+  } finally { h.cleanup(); }
+});
+
 test("token dates: a past not_before with expires_on sets both validFrom and expires", async () => {
   const h = makeHarness({
     snapshot: [
