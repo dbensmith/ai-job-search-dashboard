@@ -1,0 +1,106 @@
+# Manual re-run of the dashboard bootstrap in CI (app/deploy/setup.mjs), for a
+# deployment already in 1Password mode. It exists for one job: mint a missing
+# per-environment D1 export token into the bootstrap vault and prove the
+# settings resolve, without a local or desktop 1Password session. Dispatch
+# only, so nothing runs on a push or a pull request.
+# 1Password mode only, by design. This assumes the deploy token, settings and
+# TF encryption items already exist in the vault, so setup reads them back (no
+# prompts), keeps existing items, and mints only missing export tokens.
+# First-time setup stays local (`mise run setup`): it prompts for secrets CI
+# cannot supply, and env-mode secret writing needs a PAT the workflow token
+# does not have. Minting needs Account API Tokens Write on the deploy token;
+# a mint failure names that fix. Bootstrap-only mode writes vault items only and
+# skips GitHub variable/secret updates (already set — that is how CI authenticated,
+# and a read-only workflow token cannot rewrite them), so the run reaches preflight
+# instead of failing on a GitHub settings write after minting. Then preflight
+# verifies that the references in app/1password.env resolve. Every command is the
+# same one a re-run uses locally; see app/DEPLOY.md.
+name: Bootstrap dashboard tokens
+
+on:
+  workflow_dispatch:
+    inputs:
+      vault:
+        description: "1Password vault name. Empty uses the OP_VAULT_BOOTSTRAP repository variable."
+        type: string
+        required: false
+        default: ""
+      hostname:
+        description: "Dashboard hostname. Empty keeps the hostname already in the settings item."
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bootstrap-dashboard
+  cancel-in-progress: false
+
+jobs:
+  bootstrap:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # Tools and tasks come from app/mise.toml (versions checksummed in mise.lock), so CI runs exactly what
+      # `mise run <task>` runs on a dev box. The mise binary version is declared once in .mise-version,
+      # shared with .github/actions/dashboard; Renovate bumps that file, not this step.
+      - name: Read pinned mise version
+        id: mise-version
+        shell: bash
+        run: echo "version=$(cat .mise-version)" >> "$GITHUB_OUTPUT"
+      - uses: jdx/mise-action@90f833d396d0cc3674b631d2d225e306476c303a # v5.2.10
+        with:
+          version: ${{ steps.mise-version.outputs.version }}
+          working_directory: ./app
+          cache: true
+          persist_github_token: false
+
+      - name: Keep the vault name out of the log
+        shell: bash
+        env:
+          OP_VAULT: ${{ inputs.vault || vars.OP_VAULT_BOOTSTRAP }}
+        run: |
+          for v in "$OP_VAULT"; do
+            [ -n "$v" ] && echo "::add-mask::$v"
+          done
+          exit 0
+
+      # A re-run in a deployment already in 1Password mode, authenticated with the existing CI service
+      # account token, so setup keeps that service account (--keep-service-account) instead of creating
+      # a replacement and overwriting the secret this run is using. --bootstrap-only likewise skips the
+      # GitHub variable/secret tail: the OP_VAULT_BOOTSTRAP variable and the service-account secret are
+      # already set (they are how this run authenticated) and a contents: read token cannot rewrite
+      # them, so minting is followed by preflight. Values reach the script only through the environment
+      # above, never through interpolation inside the script itself.
+      - name: Bootstrap (mint missing D1 export tokens)
+        shell: bash
+        working-directory: app
+        env:
+          OP_VAULT_BOOTSTRAP: ${{ inputs.vault || vars.OP_VAULT_BOOTSTRAP }}
+          OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          BOOTSTRAP_HOSTNAME: ${{ inputs.hostname }}
+        run: |
+          args=(node deploy/setup.mjs --source 1password --vault "$OP_VAULT_BOOTSTRAP" --keep-service-account --bootstrap-only)
+          if [ -n "$BOOTSTRAP_HOSTNAME" ]; then
+            args+=(--hostname "$BOOTSTRAP_HOSTNAME")
+          fi
+          "${args[@]}"
+
+      # Proves the new app/1password.env references resolve and the token read from the vault has every
+      # permission preflight names. The report goes to the job summary; there is no pull request comment
+      # to post from a manual run, so no COMMENT_FILE is set.
+      - name: "Preflight: settings resolve"
+        shell: bash
+        working-directory: app
+        env:
+          MISE_TRUSTED_CONFIG_PATHS: ${{ github.workspace }}/app
+          OP_VAULT_BOOTSTRAP: ${{ inputs.vault || vars.OP_VAULT_BOOTSTRAP }}
+          OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
+        run: mise run preflight
