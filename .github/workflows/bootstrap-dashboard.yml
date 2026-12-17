@@ -1,35 +1,59 @@
-# Manual re-run of the dashboard bootstrap in CI (app/deploy/setup.mjs), for a
-# deployment already in 1Password mode. It exists for one job: mint a missing
-# per-environment D1 export token into the bootstrap vault and prove the
-# settings resolve, without a local or desktop 1Password session. Dispatch
-# only, so nothing runs on a push or a pull request.
-# 1Password mode only, by design. This assumes the deploy token, settings and
-# TF encryption items already exist in the vault, so setup reads them back (no
-# prompts), keeps existing items, and mints only missing export tokens.
-# First-time setup stays local (`mise run setup`): it prompts for secrets CI
-# cannot supply, and env-mode secret writing needs a PAT the workflow token
-# does not have. Minting needs Account API Tokens Write on the deploy token;
-# a mint failure names that fix. Bootstrap-only mode writes vault items only and
-# skips GitHub variable/secret updates (already set — that is how CI authenticated,
-# and a read-only workflow token cannot rewrite them), so the run reaches preflight
-# instead of failing on a GitHub settings write after minting. Then preflight
-# verifies that the references in app/1password.env resolve. Every command is the
-# same one a re-run uses locally; see app/DEPLOY.md.
+# Manual bootstrap of the dashboard (app/deploy/setup.mjs) in CI, for two uses:
+#   re-run      an existing 1Password-mode deployment: bootstrap_only=true and
+#               keep_service_account=true write vault items only (no GitHub
+#               settings writes) and end at preflight. This is the way to mint
+#               a missing per-environment D1 export token without a local
+#               1Password session.
+#   greenfield  a first install run in CI instead of locally: full setup,
+#               including the GitHub settings tail. Root credentials are the
+#               only prerequisites, and they cannot be scripted: in 1Password
+#               mode the vault, a service-account token scoped read/write on
+#               it, and the deploy-token item must already exist (service-
+#               account creation stays a local, admin-session step, so CI
+#               greenfield keeps the pre-provisioned service account); in env
+#               mode the Cloudflare API token secret must be set beforehand.
+#               Either way, the tail writes repository variables/secrets with
+#               the BOOTSTRAP_GITHUB_TOKEN secret (a PAT with Administration
+#               on this repo) when it is set; without it, the workflow token
+#               (contents: read) cannot make those writes.
+# Dispatch only, so nothing runs on a push or a pull request. Minting export
+# tokens needs Account API Tokens Write on the deploy token in either mode;
+# a mint failure names that fix. Then preflight verifies that the settings
+# resolve. Local `mise run setup` remains canonical for first-time bootstrap
+# where a desktop 1Password session is available; see app/DEPLOY.md.
 name: Bootstrap dashboard tokens
 
 on:
   workflow_dispatch:
     inputs:
+      source:
+        description: "Settings store: 1password (vault items) or env (GitHub secrets)."
+        type: choice
+        options: [1password, env]
+        default: 1password
       vault:
-        description: "1Password vault name. Empty uses the OP_VAULT_BOOTSTRAP repository variable."
+        description: "1Password vault name (1password only). Empty uses the OP_VAULT_BOOTSTRAP repository variable."
         type: string
         required: false
         default: ""
       hostname:
-        description: "Dashboard hostname. Empty keeps the hostname already in the settings item."
+        description: "Dashboard hostname. Empty keeps the existing settings item/secret value; required for greenfield without one."
         type: string
         required: false
         default: ""
+      emails:
+        description: "Access sign-in emails, comma-separated. Empty keeps the existing value; required for greenfield without one."
+        type: string
+        required: false
+        default: ""
+      keep_service_account:
+        description: "Keep the existing CI service account instead of creating one (recommended for CI runs)."
+        type: boolean
+        default: false
+      bootstrap_only:
+        description: "Vault items only: skip GitHub variable/secret writes and end at preflight (re-run mode, 1password)."
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -55,6 +79,10 @@ jobs:
         shell: bash
         run: echo "version=$(cat .mise-version)" >> "$GITHUB_OUTPUT"
       - uses: jdx/mise-action@90f833d396d0cc3674b631d2d225e306476c303a # v5.2.10
+        env:
+          # A developer's local override must not decide what the dashboard installs,
+          # and its tools are not in app/mise.lock, which mise-action requires with --locked.
+          MISE_IGNORED_CONFIG_PATHS: ${{ github.workspace }}/mise.local.toml
         with:
           version: ${{ steps.mise-version.outputs.version }}
           working_directory: ./app
@@ -71,36 +99,62 @@ jobs:
           done
           exit 0
 
-      # A re-run in a deployment already in 1Password mode, authenticated with the existing CI service
-      # account token, so setup keeps that service account (--keep-service-account) instead of creating
-      # a replacement and overwriting the secret this run is using. --bootstrap-only likewise skips the
-      # GitHub variable/secret tail: the OP_VAULT_BOOTSTRAP variable and the service-account secret are
-      # already set (they are how this run authenticated) and a contents: read token cannot rewrite
-      # them, so minting is followed by preflight. Values reach the script only through the environment
-      # above, never through interpolation inside the script itself.
+      # Values reach the script only through the environment, never through interpolation inside the
+      # script itself. GH_TOKEN prefers the BOOTSTRAP_GITHUB_TOKEN PAT secret (greenfield writes
+      # repository variables/secrets with it) and falls back to the workflow token (contents: read),
+      # which is enough for a bootstrap-only re-run that writes nothing to GitHub. CLOUDFLARE_API_TOKEN
+      # is the env-mode supply path; in a 1Password-mode deployment that secret is empty and setup
+      # reads the token from its vault item instead. The hostname/emails secrets are fallbacks for
+      # "keep the existing value" in env mode; empty in a 1Password-mode deployment, where setup reads
+      # the settings item. Boolean inputs arrive as the strings true/false and are compared as such.
       - name: Bootstrap (mint missing D1 export tokens)
         shell: bash
         working-directory: app
         env:
+          BOOTSTRAP_SOURCE: ${{ inputs.source }}
+          BOOTSTRAP_HOSTNAME: ${{ inputs.hostname }}
+          BOOTSTRAP_EMAILS: ${{ inputs.emails }}
+          KEEP_SERVICE_ACCOUNT: ${{ inputs.keep_service_account }}
+          BOOTSTRAP_ONLY: ${{ inputs.bootstrap_only }}
           OP_VAULT_BOOTSTRAP: ${{ inputs.vault || vars.OP_VAULT_BOOTSTRAP }}
           OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
-          GH_TOKEN: ${{ github.token }}
-          BOOTSTRAP_HOSTNAME: ${{ inputs.hostname }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_HOSTNAME: ${{ secrets.CLOUDFLARE_HOSTNAME || vars.CLOUDFLARE_HOSTNAME }}
+          CLOUDFLARE_ACCESS_ALLOWED_EMAILS: ${{ secrets.CLOUDFLARE_ACCESS_ALLOWED_EMAILS || vars.CLOUDFLARE_ACCESS_ALLOWED_EMAILS }}
+          GH_TOKEN: ${{ secrets.BOOTSTRAP_GITHUB_TOKEN || github.token }}
         run: |
-          args=(node deploy/setup.mjs --source 1password --vault "$OP_VAULT_BOOTSTRAP" --keep-service-account --bootstrap-only)
+          args=(node deploy/setup.mjs --source "$BOOTSTRAP_SOURCE")
+          if [ "$BOOTSTRAP_SOURCE" = "1password" ]; then
+            args+=(--vault "$OP_VAULT_BOOTSTRAP")
+          fi
           if [ -n "$BOOTSTRAP_HOSTNAME" ]; then
             args+=(--hostname "$BOOTSTRAP_HOSTNAME")
           fi
+          if [ -n "$BOOTSTRAP_EMAILS" ]; then
+            args+=(--emails "$BOOTSTRAP_EMAILS")
+          fi
+          if [ "$KEEP_SERVICE_ACCOUNT" = "true" ]; then
+            args+=(--keep-service-account)
+          fi
+          if [ "$BOOTSTRAP_ONLY" = "true" ]; then
+            args+=(--bootstrap-only)
+          fi
           "${args[@]}"
 
-      # Proves the new app/1password.env references resolve and the token read from the vault has every
-      # permission preflight names. The report goes to the job summary; there is no pull request comment
-      # to post from a manual run, so no COMMENT_FILE is set.
+      # Proves the settings resolve in whichever mode ran: 1Password references through op run, or the
+      # env-mode values mapped here (secrets written during this run are picked up from app/.env, which
+      # setup writes on the runner). The env mappings are conditional on source so 1Password mode never
+      # also sets plain Cloudflare names, which preflight refuses as a mixed source. The report goes to
+      # the job summary; there is no pull request comment to post, so no COMMENT_FILE is set.
       - name: "Preflight: settings resolve"
         shell: bash
         working-directory: app
         env:
           MISE_TRUSTED_CONFIG_PATHS: ${{ github.workspace }}/app
-          OP_VAULT_BOOTSTRAP: ${{ inputs.vault || vars.OP_VAULT_BOOTSTRAP }}
-          OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
+          OP_VAULT_BOOTSTRAP: ${{ inputs.source == '1password' && (inputs.vault || vars.OP_VAULT_BOOTSTRAP) || '' }}
+          OP_SERVICE_ACCOUNT_TOKEN: ${{ inputs.source == '1password' && secrets.OP_SERVICE_ACCOUNT_TOKEN || '' }}
+          CLOUDFLARE_API_TOKEN: ${{ inputs.source == 'env' && secrets.CLOUDFLARE_API_TOKEN || '' }}
+          CLOUDFLARE_HOSTNAME: ${{ inputs.source == 'env' && (inputs.hostname || secrets.CLOUDFLARE_HOSTNAME || vars.CLOUDFLARE_HOSTNAME) || '' }}
+          CLOUDFLARE_ACCESS_ALLOWED_EMAILS: ${{ inputs.source == 'env' && (inputs.emails || secrets.CLOUDFLARE_ACCESS_ALLOWED_EMAILS || vars.CLOUDFLARE_ACCESS_ALLOWED_EMAILS) || '' }}
+          TF_ENCRYPTION: ${{ inputs.source == 'env' && secrets.TF_ENCRYPTION || '' }}
         run: mise run preflight
