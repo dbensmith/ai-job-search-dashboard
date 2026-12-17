@@ -141,6 +141,37 @@ test("runD1Backup polls, downloads, stores at backups/YYYY-MM-DD.sql and records
   ]);
 });
 
+test("runD1Backup calls step.sleep as a method without .bind (Workflow step RPC has no bind)", async () => {
+  const env = backupEnv();
+  const { fetchFn } = exportFetch({ polls: 1 });
+  const calls = [];
+  const sleep = new Proxy(function sleep() {}, {
+    get(target, prop) {
+      if (prop === "bind") throw new TypeError('The RPC receiver does not implement the method "bind".');
+      return Reflect.get(target, prop);
+    },
+    apply(_target, _thisArg, args) {
+      calls.push(`${args[0]}:${args[1]}`);
+    },
+  });
+  const step = {
+    async do(name, fn) {
+      calls.push(name);
+      return fn();
+    },
+    sleep,
+  };
+  const result = await runD1Backup({ env, step, fetchFn, now: () => FIXED_NOW });
+  assert.equal(result.ok, true);
+  assert.deepEqual(calls, [
+    "start-d1-export",
+    "wait-export-0:5 seconds",
+    "poll-export-0",
+    "save-d1-dump",
+    "record-backup-status",
+  ]);
+});
+
 test("runD1Backup completes without polling when the first reply is already complete", async () => {
   const env = backupEnv();
   const { fetchFn, calls } = exportFetch({ polls: 0 });

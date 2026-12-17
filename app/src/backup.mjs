@@ -85,8 +85,11 @@ export async function runD1Backup({ env, step, fetchFn = fetch, now = () => new 
   const workflowStep = step && typeof step.do === "function"
     ? step
     : { do: async (_name, fn) => fn(), sleep: async () => {} };
+  // Call step.sleep as a method on the Workflow step object: in the Workers
+  // runtime the step methods are RPC stubs, and calling .bind on them throws
+  // "The RPC receiver does not implement the method \"bind\"".
   const sleepFn = typeof workflowStep.sleep === "function"
-    ? workflowStep.sleep.bind(workflowStep)
+    ? (name, duration) => workflowStep.sleep(name, duration)
     : async () => {};
 
   const startedAt = now();
