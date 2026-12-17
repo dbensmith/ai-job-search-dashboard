@@ -517,6 +517,7 @@ export async function runSetup(opts = {}) {
   const guestLocal = guestLocalRaw ? String(guestLocalRaw).trim() : "";
   const adopt = pick("tokenItem") || null;
   const keepSa = pick("keepServiceAccount") === true;
+  const bootstrapOnly = pick("bootstrapOnly") === true;
 
   if (!repo && !dryRun) {
     try {
@@ -743,15 +744,24 @@ export async function runSetup(opts = {}) {
         ghSecretSet("OP_SERVICE_ACCOUNT_TOKEN", repo, saToken, exec);
       });
     }
-    step("gh variable set OP_VAULT_BOOTSTRAP + app/.env", () => assertOk(exec("gh", ["variable", "set", "OP_VAULT_BOOTSTRAP", "-R", repo, "--body", vault], { capture: true, captureStderr: true }), "gh variable set"));
-    setEnvLocal("OP_VAULT_BOOTSTRAP", vault, fsDeps);
-    step("remove legacy OP_VAULT variable", () => deleteQuietly(exec, "gh", ["variable", "delete", "OP_VAULT", "-R", repo]));
-    setEnvLocal("OP_VAULT", null, fsDeps);
-    for (const n of [...NAMES, "TF_ENCRYPTION", ...EXPORT_TOKEN_VARS]) {
-      step(`remove GitHub secret + app/.env entry ${n}`, () => deleteQuietly(exec, "gh", ["secret", "delete", n, "-R", repo]));
-      setEnvLocal(n, null, fsDeps);
+    // --bootstrap-only: vault items only, no GitHub settings writes. Used by the CI bootstrap workflow
+    // (whose contents: read token cannot write repository variables or secrets; both are already set —
+    // they are how CI authenticated) and by setup.ps1 -BootstrapOnly. Everything above this tail
+    // (vault snapshot, existing-value reads, token verify, TF_ENCRYPTION, settings item, export-token
+    // mint/keep) runs exactly as before; the env-mode branch below is unchanged.
+    if (bootstrapOnly) {
+      log("bootstrap-only: skipping GitHub variable/secret updates (already configured; CI token cannot write them)");
+    } else {
+      step("gh variable set OP_VAULT_BOOTSTRAP + app/.env", () => assertOk(exec("gh", ["variable", "set", "OP_VAULT_BOOTSTRAP", "-R", repo, "--body", vault], { capture: true, captureStderr: true }), "gh variable set"));
+      setEnvLocal("OP_VAULT_BOOTSTRAP", vault, fsDeps);
+      step("remove legacy OP_VAULT variable", () => deleteQuietly(exec, "gh", ["variable", "delete", "OP_VAULT", "-R", repo]));
+      setEnvLocal("OP_VAULT", null, fsDeps);
+      for (const n of [...NAMES, "TF_ENCRYPTION", ...EXPORT_TOKEN_VARS]) {
+        step(`remove GitHub secret + app/.env entry ${n}`, () => deleteQuietly(exec, "gh", ["secret", "delete", n, "-R", repo]));
+        setEnvLocal(n, null, fsDeps);
+      }
+      log(`1Password mode: OP_VAULT_BOOTSTRAP=${vault} (repository variable and app/.env); Cloudflare GitHub secrets and app/.env entries removed.`);
     }
-    log(`1Password mode: OP_VAULT_BOOTSTRAP=${vault} (repository variable and app/.env); Cloudflare GitHub secrets and app/.env entries removed.`);
   } else {
     let tfe = envTfe;
     if (!tfe && snapshotVault && !dryRun && (env.OP_VAULT_BOOTSTRAP || existsItem(LEGACY_ITEM) || existsItem(TFE_ITEM))) {
@@ -795,7 +805,7 @@ export async function runSetup(opts = {}) {
   }
 
   log("Check: mise run settings, then mise run preflight. Then open a PR or run the Dashboard workflow (plan).");
-  return { source, vault, targetVault: vault, repo, hostname: String(hostname), emails: String(emails), allowedEmails: String(emails), dryRun, tokenFromItem, bootstrapOnly: pick("bootstrapOnly") === true };
+  return { source, vault, targetVault: vault, repo, hostname: String(hostname), emails: String(emails), allowedEmails: String(emails), dryRun, tokenFromItem, bootstrapOnly };
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

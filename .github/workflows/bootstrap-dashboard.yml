@@ -9,9 +9,12 @@
 # First-time setup stays local (`mise run setup`): it prompts for secrets CI
 # cannot supply, and env-mode secret writing needs a PAT the workflow token
 # does not have. Minting needs Account API Tokens Write on the deploy token;
-# a mint failure names that fix. Then preflight verifies that the references
-# in app/1password.env resolve. Every command is the same one a re-run uses
-# locally; see app/DEPLOY.md.
+# a mint failure names that fix. Bootstrap-only mode writes vault items only and
+# skips GitHub variable/secret updates (already set — that is how CI authenticated,
+# and a read-only workflow token cannot rewrite them), so the run reaches preflight
+# instead of failing on a GitHub settings write after minting. Then preflight
+# verifies that the references in app/1password.env resolve. Every command is the
+# same one a re-run uses locally; see app/DEPLOY.md.
 name: Bootstrap dashboard tokens
 
 on:
@@ -70,8 +73,11 @@ jobs:
 
       # A re-run in a deployment already in 1Password mode, authenticated with the existing CI service
       # account token, so setup keeps that service account (--keep-service-account) instead of creating
-      # a replacement and overwriting the secret this run is using. Values reach the script only through
-      # the environment above, never through interpolation inside the script itself.
+      # a replacement and overwriting the secret this run is using. --bootstrap-only likewise skips the
+      # GitHub variable/secret tail: the OP_VAULT_BOOTSTRAP variable and the service-account secret are
+      # already set (they are how this run authenticated) and a contents: read token cannot rewrite
+      # them, so minting is followed by preflight. Values reach the script only through the environment
+      # above, never through interpolation inside the script itself.
       - name: Bootstrap (mint missing D1 export tokens)
         shell: bash
         working-directory: app
@@ -81,7 +87,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BOOTSTRAP_HOSTNAME: ${{ inputs.hostname }}
         run: |
-          args=(node deploy/setup.mjs --source 1password --vault "$OP_VAULT_BOOTSTRAP" --keep-service-account)
+          args=(node deploy/setup.mjs --source 1password --vault "$OP_VAULT_BOOTSTRAP" --keep-service-account --bootstrap-only)
           if [ -n "$BOOTSTRAP_HOSTNAME" ]; then
             args+=(--hostname "$BOOTSTRAP_HOSTNAME")
           fi

@@ -1311,6 +1311,7 @@ test("bootstrap workflow: manual dispatch only, read-only, 1Password setup then 
   assert.ok(wf.includes("node deploy/setup.mjs --source 1password"), "bootstrap runs setup.mjs in 1Password mode only");
   assert.ok(wf.includes('--vault "$OP_VAULT_BOOTSTRAP"'));
   assert.ok(wf.includes("--keep-service-account"), "a re-run keeps the existing CI service account");
+  assert.ok(wf.includes("--bootstrap-only"), "bootstrap-only skips GitHub variable/secret writes the read-only workflow token cannot make");
   assert.ok(wf.includes('args+=(--hostname "$BOOTSTRAP_HOSTNAME")'), "hostname is passed only when supplied");
   const setupLine = wf.split("\n").find((l) => l.includes("node deploy/setup.mjs"));
   assert.ok(setupLine && !setupLine.includes("${{"), "no expression interpolation inside the setup script");

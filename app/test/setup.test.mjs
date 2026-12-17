@@ -834,6 +834,29 @@ test("switching env -> 1password deletes D1 export GitHub secrets and app/.env e
   } finally { h.cleanup(); }
 });
 
+test("1password bootstrap-only: mints missing export tokens and skips the GitHub settings tail", async () => {
+  const h = makeHarness({ snapshot: [], envFileContent: "CLOUDFLARE_API_TOKEN=old\n" });
+  try {
+    const r = await runSetup(deps(h, {
+      argv: ["--source", "1password", "--vault", "ai-job-search-bootstrap", "--hostname", "dashboard.example.com", "--emails", "a@example.com", "--repo", "owner/repo", "--keep-service-account", "--bootstrap-only"],
+      env: { CLOUDFLARE_API_TOKEN: "tok" },
+    }));
+    assert.equal(r.bootstrapOnly, true);
+    assert.equal(exportTokenPosts(h).length, 2, "missing per-environment export tokens are still minted");
+    for (const title of [TFE_ITEM, TOKEN_ITEM, SETTINGS_ITEM, EXPORT_PRD_ITEM, EXPORT_STG_ITEM]) {
+      assert.ok(h.createdItems.some((c) => c.item.title === title), `${title} item is still created`);
+    }
+    assert.ok(!h.calls.some((c) => c.line.startsWith("gh variable set")), "no gh variable set");
+    assert.ok(!h.calls.some((c) => c.line.startsWith("gh variable delete")), "no gh variable delete");
+    assert.ok(!h.calls.some((c) => c.line.startsWith("gh secret delete")), "no gh secret delete");
+    assert.ok(!h.calls.some((c) => c.line.startsWith("gh secret set")), "no gh secret set");
+    assert.match(h.logs.join("\n"), /bootstrap-only: skipping GitHub variable\/secret updates/);
+    const envText = readFileSync(h.envFile, "utf8");
+    assert.match(envText, /^CLOUDFLARE_API_TOKEN=old$/m, "the skipped tail leaves app/.env untouched");
+    assert.doesNotMatch(envText, /OP_VAULT_BOOTSTRAP/);
+  } finally { h.cleanup(); }
+});
+
 test("env mode calls gh secret list at most once and sets core secrets before minting export tokens", async () => {
   const h = makeHarness({ envFileContent: "" }); // no local TF_ENCRYPTION, no supplied export tokens
   try {
