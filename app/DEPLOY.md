@@ -100,6 +100,8 @@ The Workflow needs an **export-only** Cloudflare API token per environment, and 
 
 The `vault` input (1Password mode only) overrides the `OP_VAULT_BOOTSTRAP` repository variable. Local `mise run setup` remains canonical for first-time bootstrap where a desktop 1Password session is available.
 
+**Archived settings duplicate.** If secret resolution fails with `could not find item ai-job-search-deploy-settings … deleted or archived` while an active item exists, an archived same-title copy is shadowing title resolution: setup keeps an unchanged settings item, reads it by UUID when title resolution fails, and deletes archived copies by UUID on a best-effort basis. The 1Password CLI has no permanent-delete flag (`op item delete --help` lists only `--archive`/`--vault`), so if resolution still fails, purge the archived copy in the 1Password app (Archive, then Recently Deleted → Destroy permanently) and re-run setup.
+
 ## Which scenario am I in?
 
 | You have | What happens |
