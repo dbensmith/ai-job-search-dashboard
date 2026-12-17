@@ -261,6 +261,71 @@ export function getExistingValues(opts = {}) {
 }
 
 /**
+ * Read the settings item's hostname/allowed_emails BY UUID via `op item get`.
+ * Fallback for when title-based `op run` resolution fails (for example an
+ * archived same-title copy shadows the title): the snapshot id is
+ * unambiguous. `--reveal` is required because both fields are CONCEALED;
+ * stdout is captured into memory and never logged. Returns nulls when the
+ * item has no id or the read fails; the values are used only for comparison
+ * and to fill values the caller is still missing, never logged.
+ */
+export function getSettingsValuesById({ vault, items = [], exec = defaultExec, log = () => {} } = {}) {
+  const empty = { hostname: null, emails: null };
+  const item = (items || []).find((it) => it && typeof it === "object" && it.title === SETTINGS_ITEM && it.id);
+  if (!vault || !item) return empty;
+  try {
+    const result = assertOk(exec("op", ["item", "get", String(item.id), "--vault", vault, "--format", "json", "--reveal"], { capture: true, captureStderr: true }), "op item get");
+    const text = outText(result).trim();
+    if (!text) return empty;
+    const parsed = JSON.parse(text);
+    const fields = Array.isArray(parsed?.fields) ? parsed.fields : [];
+    const pick = (...keys) => {
+      const field = fields.find((f) => f && (keys.includes(f.id) || keys.includes(f.label)));
+      return field ? unconcealed(field.value) : null;
+    };
+    return { hostname: pick("hostname"), emails: pick("allowed_emails", "emails") };
+  } catch (e) {
+    log(`op item get for ${SETTINGS_ITEM} by id failed: ${textOfError(e).split("\n")[0] || "unknown error"}`);
+    return empty;
+  }
+}
+
+/**
+ * UUIDs of archived copies of the settings item, discovered via
+ * `op item list --include-archive` (the default list excludes the Archive).
+ * A same-title item whose id is not one of the active snapshot ids can only
+ * be an archived copy. Best-effort: failures return [].
+ */
+export function findArchivedSettingsIds({ vault, items = [], exec = defaultExec, log = () => {} } = {}) {
+  if (!vault) return [];
+  try {
+    const activeIds = new Set((items || []).filter((it) => it && typeof it === "object" && it.title === SETTINGS_ITEM && it.id).map((it) => String(it.id)));
+    const result = assertOk(exec("op", ["item", "list", "--vault", vault, "--include-archive", "--format", "json"], { capture: true, captureStderr: true }), "op item list");
+    const text = outText(result).trim();
+    if (!text) return [];
+    const parsed = JSON.parse(text);
+    const list = Array.isArray(parsed) ? parsed : [];
+    return list.filter((it) => it && typeof it === "object" && it.title === SETTINGS_ITEM && it.id && !activeIds.has(String(it.id))
+      && (activeIds.size > 0 || it.archived === true || it.trashed === true))
+      .map((it) => String(it.id));
+  } catch (e) {
+    log(`listing archived ${SETTINGS_ITEM} items failed: ${textOfError(e).split("\n")[0] || "unknown error"}`);
+    return [];
+  }
+}
+
+/** The item id in an `op item delete --archive` JSON result, when it carries one. */
+function archivedIdFromOutput(result) {
+  const text = outText(result).trim();
+  if (!text) return null;
+  try {
+    const parsed = JSON.parse(text);
+    const first = Array.isArray(parsed) ? parsed[0] : parsed;
+    return first?.id ? String(first.id) : null;
+  } catch { return null; }
+}
+
+/**
  * Create a 1Password item from a --template file (mode 0o600, deleted in
  * finally). Stdout, which echoes the secret fields, is never printed; stderr
  * is logged only on error.
@@ -566,6 +631,13 @@ export async function runSetup(opts = {}) {
         vault, items: existingItems, exec, source, writeFile, removeFile, tmpDir, log,
         needToken: !token, needHostname: !hostname || settingsExists, needEmails: !emails || settingsExists, needTfe: false,
       });
+      if (settingsExists && (existing.hostname == null || existing.emails == null)) {
+        // Title-based refs can fail when an archived same-title copy shadows
+        // resolution; the snapshot UUID is unambiguous. Comparison only.
+        const byId = getSettingsValuesById({ vault, items: existingItems, exec, log });
+        if (existing.hostname == null) existing.hostname = byId.hostname;
+        if (existing.emails == null) existing.emails = byId.emails;
+      }
       if (settingsExists) existingSettings = { hostname: existing.hostname, emails: existing.emails };
       if (!hostname && existing.hostname) hostname = existing.hostname;
       if (!emails && existing.emails) emails = existing.emails;
@@ -727,14 +799,37 @@ export async function runSetup(opts = {}) {
       rememberItem(TOKEN_ITEM, "API_CREDENTIAL");
     }
     if (expires === "-") log("note: the Cloudflare token never expires; consider a token with an expiry date.");
+    const settingsItemId = () => {
+      const found = existingItems.find((it) => it && typeof it === "object" && it.title === SETTINGS_ITEM && it.id);
+      return found ? String(found.id) : null;
+    };
+    const deleteArchivedSettingsById = (id) => {
+      // Best-effort cleanup of an archived same-title copy, which can shadow
+      // title-based `op run` resolution. `op item delete` has no
+      // permanent-delete flag (its --help lists only --archive/--vault;
+      // permanent destruction is a 1Password app action), so deleting the
+      // archived item by UUID is the strongest CLI cleanup available. Never
+      // fail setup for it, but never swallow it silently either.
+      try {
+        step(`delete archived ${SETTINGS_ITEM} copy`, () => assertOk(exec("op", ["item", "delete", id, "--vault", vault], { capture: true, captureStderr: true }), "op item delete"));
+      } catch (e) {
+        log(`warning: could not delete the archived ${SETTINGS_ITEM} item (${id}): ${textOfError(e).split("\n")[0] || "unknown error"} — purge it in the 1Password app (Archive, then Recently Deleted) if secret resolution still fails.`);
+      }
+    };
     if (existsItem(SETTINGS_ITEM) && existingSettings
       && existingSettings.hostname != null && existingSettings.emails != null
       && String(existingSettings.hostname).trim() === String(hostname).trim()
       && String(existingSettings.emails).trim() === String(emails).trim()) {
       log(`Keeping the 1Password item ${SETTINGS_ITEM} (values unchanged).`);
+      for (const archivedId of findArchivedSettingsIds({ vault, items: existingItems, exec, log })) deleteArchivedSettingsById(archivedId);
     } else {
+      let archivedSettingsId = null;
       if (existsItem(SETTINGS_ITEM)) {
-        step(`archive existing ${SETTINGS_ITEM}`, () => assertOk(exec("op", ["item", "delete", SETTINGS_ITEM, "--vault", vault, "--archive"], { capture: true, captureStderr: true }), "op item delete"));
+        const snapshotId = settingsItemId();
+        step(`archive existing ${SETTINGS_ITEM}`, () => {
+          const archived = assertOk(exec("op", ["item", "delete", SETTINGS_ITEM, "--vault", vault, "--archive"], { capture: true, captureStderr: true }), "op item delete");
+          archivedSettingsId = archivedIdFromOutput(archived) || snapshotId;
+        });
       }
       createOpItem(vault, {
         title: SETTINGS_ITEM, category: "SECURE_NOTE",
@@ -744,6 +839,7 @@ export async function runSetup(opts = {}) {
         ],
       }, { exec, log, dryRun, writeFile, removeFile, tmpDir });
       rememberItem(SETTINGS_ITEM, "SECURE_NOTE");
+      if (archivedSettingsId) deleteArchivedSettingsById(archivedSettingsId);
     }
     for (const envName of EXPORT_TOKEN_ENVS) await ensureExportToken(envName);
 

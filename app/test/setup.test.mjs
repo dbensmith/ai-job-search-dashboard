@@ -20,7 +20,7 @@ function opError(stderr) {
   return e;
 }
 
-function makeHarness({ snapshot = [], listMode = "ok", values = {}, envFileContent = null, secretList = [], saToken = "SA-TOKEN-SECRET", verify = null, permissionGroups = [
+function makeHarness({ snapshot = [], archiveSnapshot = null, getValues = {}, archiveIds = {}, listMode = "ok", values = {}, envFileContent = null, secretList = [], saToken = "SA-TOKEN-SECRET", verify = null, permissionGroups = [
   { id: "workers-scripts-edit-fake", name: "Workers Scripts Edit", scopes: ["com.cloudflare.api.account"] },
   { id: "d1-metadata-read-fake", name: "D1 Metadata Read", scopes: ["com.cloudflare.api.account"] },
   { id: "d1-read-fake", name: "D1 Read", scopes: ["com.cloudflare.api.account"] },
@@ -42,7 +42,25 @@ function makeHarness({ snapshot = [], listMode = "ok", values = {}, envFileConte
       if (listMode === "duplicate") throw opError(`More than one vault matches ${args[3]}`);
       if (listMode === "auth") throw opError("RequestDelegatedSession: account is not signed in (locked)");
       if (listMode === "notfound") throw opError(`${args[3]} isn't a vault: vault not found`);
+      if (args.includes("--include-archive") && archiveSnapshot !== null) return JSON.stringify(archiveSnapshot);
       return JSON.stringify(snapshot);
+    }
+    if (cmd === "op" && args[0] === "item" && args[1] === "get") {
+      const id = args[2];
+      const found = [...snapshot, ...(archiveSnapshot || [])].find((it) => it && typeof it === "object" && it.id === id);
+      const title = found?.title || "";
+      const fields = Object.entries(getValues)
+        .filter(([key]) => title && key.startsWith(`${title}/`))
+        .map(([key, value]) => { const fieldId = key.slice(title.length + 1); return { id: fieldId, label: fieldId, type: "CONCEALED", value }; });
+      return JSON.stringify({ id, title, fields });
+    }
+    if (cmd === "op" && args[0] === "item" && args[1] === "delete") {
+      if (args.includes("--archive")) {
+        const title = args[2];
+        const snapItem = snapshot.find((it) => it && typeof it === "object" && it.title === title);
+        return JSON.stringify({ id: archiveIds[title] || snapItem?.id || `${title}-archived-id`, title });
+      }
+      return "";
     }
     if (cmd === "op" && args[0] === "vault" && args[1] === "create") return "";
     if (cmd === "op" && args[0] === "item" && args[1] === "create") {
@@ -353,6 +371,81 @@ test("re-run with a changed settings hostname: settings item is archived and rec
       hostname: "other.example.com", allowed_emails: "a@example.com",
     });
     assert.ok(!h.logs.some((m) => m.includes(SETTINGS_ITEM) && /Keeping/.test(m)), "a changed settings item is not reported as kept");
+  } finally { h.cleanup(); }
+});
+
+test("changed settings item: the just-archived copy is deleted by the id from the archive output, after create", async () => {
+  const h = makeHarness({
+    snapshot: [
+      { title: TOKEN_ITEM, id: "1", category: "API_CREDENTIAL" },
+      { title: TFE_ITEM, id: "2", category: "PASSWORD" },
+      { title: SETTINGS_ITEM, category: "SECURE_NOTE" },
+    ],
+    archiveIds: { [SETTINGS_ITEM]: "archived-settings-fake-id" },
+    values: {
+      [`${TOKEN_ITEM}/credential`]: "ITEM-TOKEN",
+      [`${SETTINGS_ITEM}/hostname`]: "dashboard.example.com",
+      [`${SETTINGS_ITEM}/allowed_emails`]: "a@example.com",
+    },
+  });
+  try {
+    const { prompt } = makePrompt();
+    await runSetup(deps(h, {
+      argv: ["--source", "1password", "--vault", "ai-job-search-bootstrap", "--hostname", "other.example.com", "--emails", "a@example.com", "--repo", "owner/repo", "--keep-service-account"],
+      prompt,
+    }));
+    const recreated = h.createdItems.filter((c) => c.item.title === SETTINGS_ITEM);
+    assert.equal(recreated.length, 1, "the changed settings item is recreated once");
+    assert.equal(recreated[0].item.fields.find((f) => f.id === "hostname").value, "other.example.com");
+    const cleanupLine = "op item delete archived-settings-fake-id --vault ai-job-search-bootstrap";
+    assert.equal(h.calls.filter((c) => c.line === cleanupLine).length, 1, "the archived copy is deleted by the id carried in the archive output");
+    const createIdx = h.timeline.findIndex((t) => t.startsWith("exec op item create"));
+    const cleanupIdx = h.timeline.findIndex((t) => t === `exec ${cleanupLine}`);
+    assert.ok(createIdx >= 0 && cleanupIdx > createIdx, "cleanup runs only after the new settings item exists");
+    assert.ok(!h.logs.some((m) => /warning:/.test(m)), "successful cleanup logs no warning");
+    assert.deepEqual(h.createdItems.map((c) => c.item.title), [SETTINGS_ITEM, EXPORT_PRD_ITEM, EXPORT_STG_ITEM], "the rest of setup still runs");
+  } finally { h.cleanup(); }
+});
+
+test("settings read falls back to UUID get when title refs fail; unchanged item kept, archived duplicate deleted", async () => {
+  const activeSettings = { title: SETTINGS_ITEM, id: "settings-active-fake-id", category: "SECURE_NOTE" };
+  const h = makeHarness({
+    snapshot: [
+      { title: TOKEN_ITEM, id: "1", category: "API_CREDENTIAL" },
+      { title: TFE_ITEM, id: "2", category: "PASSWORD" },
+      activeSettings,
+    ],
+    archiveSnapshot: [
+      { title: TOKEN_ITEM, id: "1", category: "API_CREDENTIAL" },
+      { title: TFE_ITEM, id: "2", category: "PASSWORD" },
+      activeSettings,
+      { title: SETTINGS_ITEM, id: "settings-archived-fake-id", category: "SECURE_NOTE", archived: true },
+    ],
+    values: { [`${TOKEN_ITEM}/credential`]: "ITEM-TOKEN" },
+    getValues: {
+      [`${SETTINGS_ITEM}/hostname`]: "dashboard.example.com",
+      [`${SETTINGS_ITEM}/allowed_emails`]: "a@example.com",
+    },
+  });
+  try {
+    const { prompt } = makePrompt();
+    const r = await runSetup(deps(h, {
+      argv: ["--source", "1password", "--vault", "ai-job-search-bootstrap", "--hostname", "dashboard.example.com", "--emails", "a@example.com", "--repo", "owner/repo", "--keep-service-account"],
+      prompt,
+    }));
+    assert.equal(r.tokenFromItem, true, "the token-only retry still recovers the token when the settings refs fail");
+    assert.equal(h.opRunRefs.length, 2, "the title-based batch plus the token-only retry both ran");
+    const getCall = h.calls.find((c) => c.line.startsWith("op item get settings-active-fake-id"));
+    assert.ok(getCall, "settings are read by snapshot UUID when title resolution fails");
+    assert.ok(getCall.args.includes("--vault") && getCall.args.includes("--reveal"), "the concealed settings fields are revealed to stdout capture only");
+    assert.ok(!h.createdItems.some((c) => c.item.title === SETTINGS_ITEM), "the unchanged settings item is kept, not recreated");
+    assert.ok(!h.calls.some((c) => c.line.includes(SETTINGS_ITEM) && c.line.includes("--archive")), "the settings item is not archived");
+    assert.equal(h.calls.filter((c) => c.line === "op item delete settings-archived-fake-id --vault ai-job-search-bootstrap").length, 1, "the pre-existing archived duplicate is deleted by UUID");
+    assert.ok(!h.calls.some((c) => c.line.includes("op item delete settings-active-fake-id")), "the active settings item is never deleted");
+    const joined = h.logs.join("\n");
+    assert.ok(!joined.includes("dashboard.example.com") && !joined.includes("a@example.com"), "settings values are never logged");
+    assert.ok(!h.logs.some((m) => /warning:/.test(m)), "successful cleanup logs no warning");
+    assert.deepEqual(h.createdItems.map((c) => c.item.title), [EXPORT_PRD_ITEM, EXPORT_STG_ITEM], "export tokens are still minted and created");
   } finally { h.cleanup(); }
 });
 
