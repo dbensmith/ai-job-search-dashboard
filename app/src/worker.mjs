@@ -81,7 +81,17 @@ export function createWorker({ verifier, fetchFn } = {}) {
     return new Response("Not found", { status: 404 });
   }
 
-  return { fetch };
+  // Workflow schedules require a paid plan, so a free Worker cron trigger
+  // starts the D1 backup Workflow instance; no-op when the binding is absent
+  // (deployments without backups). runD1Backup ignores the event payload, so
+  // params: {} is sufficient.
+  async function scheduled(controller, env = {}) {
+    const workflow = env.D1_BACKUP_WORKFLOW;
+    if (!workflow || typeof workflow.create !== "function") return;
+    await workflow.create({ params: {} });
+  }
+
+  return { fetch, scheduled };
 }
 
 export default createWorker();

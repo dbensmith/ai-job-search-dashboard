@@ -87,11 +87,11 @@ Every apply now runs the D1 migrations automatically, right after `tofu apply` a
 
 `records-credentials` (prd) and `records-credentials-stg` read the service token from the encrypted state and write the API Credential item `ai-job-search-records` (prd) or `ai-job-search-records-stg` (stg) to the 1Password vault `OP_VAULT_APP` (default `ai-job-search`, created if missing; it must differ from `OP_VAULT_BOOTSTRAP`). The secret never prints. Remember that 1Password Families allows 1,000 service-account reads per day across the account (read once per session, never per tool call). Setup for harnesses, spikes S1-S4, D1 restore drills and the assumption register: [docs/records.md](../docs/records.md).
 
-### Daily D1 backups (prd)
+### Daily D1 backups
 
-In `prd` (or wherever `enable_backups` is true) OpenTofu also creates the `job-search-backups-prd` R2 bucket with a 30-day lifecycle on `backups/` objects, and the scheduled Workflow `job-search-d1-backup-prd` (cron `0 4 * * *`, 04:00 UTC). Each run exports the D1 database through the Cloudflare API, stores the SQL dump at `backups/YYYY-MM-DD.sql` with its SHA-256 in the object metadata, and records the result where `GET /api/backup-status` reads it.
+In every environment by default (both `prd` and `stg`, unless `enable_backups` is false) OpenTofu also creates the `job-search-backups-<env>` R2 bucket with a 30-day lifecycle on `backups/` objects, and the Workflow `job-search-d1-backup-<env>`. A Worker cron trigger (cron `0 4 * * *`, 04:00 UTC) starts a Workflow instance daily; the Workflow itself carries no schedule because Workflow scheduled triggers require a paid plan. Each run exports the D1 database through the Cloudflare API, stores the SQL dump at `backups/YYYY-MM-DD.sql` with its SHA-256 in the object metadata, and records the result where `GET /api/backup-status` reads it.
 
-The Workflow needs an **export-only** Cloudflare API token (D1 database export/read for the account; no edit, no other products). Store it as the optional secret `CLOUDFLARE_D1_EXPORT_TOKEN` (a GitHub secret in CI, or the API Credential item `ai-job-search-cloudflare-d1-export-token` in the bootstrap vault in `OP_VAULT_BOOTSTRAP` mode — add its line to `app/1password.env` when you create the item); `deploy.mjs` forwards it to OpenTofu as `TF_VAR_d1_export_token` and never logs it. When it is unset the bucket, lifecycle and Workflow are still created, but the Worker has no `CF_D1_EXPORT_TOKEN` binding and each scheduled run fails loudly until the token is set and the stack is re-applied. Off-site copying of the dumps (TrueNAS Cloud Sync) is documented in [docs/records.md](../docs/records.md).
+The Workflow needs an **export-only** Cloudflare API token per environment (D1 database export/read for the account; no edit, no other products), and the two environments never share one. `mise run setup` mints a separate token for each environment when missing — in 1Password mode the API Credential items `ai-job-search-cloudflare-d1-export-token-prd` and `ai-job-search-cloudflare-d1-export-token-stg` in the bootstrap vault, in env mode the GitHub secrets `CLOUDFLARE_D1_EXPORT_TOKEN_PRD` and `CLOUDFLARE_D1_EXPORT_TOKEN_STG`. Minting needs **Account API Tokens Write** on the deploy token; without it setup stops and names that fix — or create the token in the dashboard, paste its credential into the item, and re-run setup. `deploy.mjs` forwards only the target environment's token to OpenTofu as `TF_VAR_d1_export_token` and never logs it, so each environment's Worker receives only its own env's token. When an environment's token is unset its bucket, lifecycle, Workflow and cron trigger are still created, but that Worker's daily runs fail loudly until the token is set and that stack is re-applied. Off-site copying of the dumps (TrueNAS Cloud Sync) is documented in [docs/records.md](../docs/records.md).
 
 ## Which scenario am I in?
 
@@ -104,7 +104,7 @@ The Workflow needs an **export-only** Cloudflare API token (D1 database export/r
 | Keeping all settings in 1Password | See [Secrets Management](docs/design/secrets-management.md). Only `OP_SERVICE_ACCOUNT_TOKEN` is stored in GitHub |
 | Not using Actions | Run the same tasks locally with mise, see *Local development* |
 
-Optional repository variables: `CLOUDFLARE_ACCOUNT_ID` (default: the account that owns the zone), `CLOUDFLARE_ACCESS_TEAM_NAME` (only used when the account has no Zero Trust team; must be unused across Cloudflare), `CLOUDFLARE_HOSTNAME_STG` (stg hostname override; default derives `<first-label>-stg.<rest>` from `CLOUDFLARE_HOSTNAME`), `CLOUDFLARE_D1_EXPORT_TOKEN` (optional secret; see *Daily D1 backups* below).
+Optional repository variables: `CLOUDFLARE_ACCOUNT_ID` (default: the account that owns the zone), `CLOUDFLARE_ACCESS_TEAM_NAME` (only used when the account has no Zero Trust team; must be unused across Cloudflare), `CLOUDFLARE_HOSTNAME_STG` (stg hostname override; default derives `<first-label>-stg.<rest>` from `CLOUDFLARE_HOSTNAME`), `CLOUDFLARE_D1_EXPORT_TOKEN_PRD` / `CLOUDFLARE_D1_EXPORT_TOKEN_STG` (optional per-environment secrets; see *Daily D1 backups* below).
 
 ## State encryption
 
@@ -136,7 +136,7 @@ You may narrow the token to your one account and the one zone on the same screen
 | R2 bucket for OpenTofu state | OpenTofu bootstrap stack (`infra/bootstrap`), applied only when the bucket is missing; its state then moves into that bucket, and state is locked with a lock file (`use_lockfile`) |
 | The bucket's S3 credentials | derived from the token |
 | D1 records database, R2 files bucket, Access service token | OpenTofu (`infra/main.tf`, provider pinned) |
-| R2 backups bucket (`job-search-backups-prd`), its 30-day lifecycle, and the scheduled daily D1 backup Workflow (`job-search-d1-backup-prd`) | OpenTofu (`infra/main.tf`, prd by default; `enable_backups` overrides) |
+| R2 backups bucket (`job-search-backups-<env>`), its 30-day lifecycle, the daily D1 backup Workflow (`job-search-d1-backup-<env>`), and the Worker cron trigger (`0 4 * * *`) that starts it | OpenTofu (`infra/main.tf`, every environment by default; `enable_backups` overrides) |
 | Zero Trust team (if none), Access policies and application, the Worker with `app/web` assets, its custom domain | OpenTofu (`infra/main.tf`, provider pinned) |
 | `site/` (the public demo and PR preview) | `python tools/build_report.py` |
 

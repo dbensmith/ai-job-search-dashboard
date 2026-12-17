@@ -131,6 +131,8 @@ export const OP_ITEMS = {
   CLOUDFLARE_HOSTNAME: "ai-job-search-deploy-settings",
   CLOUDFLARE_ACCESS_ALLOWED_EMAILS: "ai-job-search-deploy-settings",
   TF_ENCRYPTION: "ai-job-search-tf-encryption",
+  CLOUDFLARE_D1_EXPORT_TOKEN_PRD: "ai-job-search-cloudflare-d1-export-token-prd",
+  CLOUDFLARE_D1_EXPORT_TOKEN_STG: "ai-job-search-cloudflare-d1-export-token-stg",
 };
 
 export function envProblems(env, envNameOrOpts) {
@@ -295,13 +297,20 @@ export async function preflight(env, { fetchFn = fetch, report = makeReport(env)
 }
 
 export function makeApi(env, fetchFn = fetch) {
-  return async (path) => {
-    const res = await fetchFn(`https://api.cloudflare.com/client/v4${path}`, { headers: { Authorization: `Bearer ${env.CLOUDFLARE_API_TOKEN}` } });
+  return async (path, opts = {}) => {
+    const method = opts.method || "GET";
+    const init = { headers: { Authorization: `Bearer ${env.CLOUDFLARE_API_TOKEN}` } };
+    if (opts.method) init.method = opts.method;
+    if (opts.body !== undefined) {
+      init.headers["Content-Type"] = "application/json";
+      init.body = JSON.stringify(opts.body);
+    }
+    const res = await fetchFn(`https://api.cloudflare.com/client/v4${path}`, init);
     let json = {};
     try { json = await res.json(); } catch { /* non-JSON body */ }
     if (!res.ok || json.success === false) {
       const msg = (json.errors || []).map((e) => e.message).join("; ") || `HTTP ${res.status}`;
-      const err = new DeployError(`Cloudflare API GET ${path} failed: ${msg}`);
+      const err = new DeployError(`Cloudflare API ${method} ${path} failed: ${msg}`);
       err.status = res.status;
       throw err;
     }
@@ -771,9 +780,11 @@ export async function run({ env, fetchFn = fetch, exec = defaultExec, log = cons
   const vars = { env: envName, account_id: c.account, hostname: c.host, allowed_emails: JSON.stringify(c.emails), manage_org: String(manageOrg), team_name: c.teamName, team_domain: existingDomain,
     zone_id: zone.id, compatibility_date: compatibilityDate(template) };
   Object.assign(tfEnv, Object.fromEntries(Object.entries(vars).map(([k, v]) => [`TF_VAR_${k}`, v])));
-  // The export-only token for the daily D1 backup Workflow is optional: forward
-  // it when present, never log it (OpenTofu also marks the variable sensitive).
-  if (env.CLOUDFLARE_D1_EXPORT_TOKEN) tfEnv.TF_VAR_d1_export_token = env.CLOUDFLARE_D1_EXPORT_TOKEN;
+  // The per-environment export-only token for the daily D1 backup Workflow is
+  // optional: forward this environment's token when present, never log it
+  // (OpenTofu also marks the variable sensitive).
+  const d1ExportToken = envName === "stg" ? env.CLOUDFLARE_D1_EXPORT_TOKEN_STG : env.CLOUDFLARE_D1_EXPORT_TOKEN_PRD;
+  if (d1ExportToken) tfEnv.TF_VAR_d1_export_token = d1ExportToken;
 
   if (!apply) {
     // Validates wrangler.toml and the web/ folder the way wrangler would upload them, and writes dist/entry.js for the

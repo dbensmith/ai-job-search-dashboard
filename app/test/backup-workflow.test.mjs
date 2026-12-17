@@ -301,6 +301,45 @@ test("POST /api/backup-status answers 405 with Allow: GET, HEAD; browser JWT rea
   assert.equal((await res.json()).error, "method_not_allowed");
 });
 
+test("scheduled starts the D1 backup Workflow once with empty params", async () => {
+  const worker = createWorker();
+  const calls = [];
+  const env = {
+    D1_BACKUP_WORKFLOW: {
+      async create(arg) {
+        calls.push(arg);
+      },
+    },
+  };
+  await worker.scheduled({}, env);
+  assert.deepEqual(calls, [{ params: {} }]);
+});
+
+test("scheduled is a no-op without a usable D1_BACKUP_WORKFLOW binding", async () => {
+  const worker = createWorker();
+  await assert.doesNotReject(worker.scheduled({}, {}));
+  await assert.doesNotReject(worker.scheduled({}, { D1_BACKUP_WORKFLOW: { create: "not-a-function" } }));
+  await assert.doesNotReject(worker.scheduled({}));
+});
+
+test("infra: backup Workflow carries no schedule; the Worker cron trigger carries the daily cron", () => {
+  const mainTf = readFileSync(new URL("../infra/main.tf", import.meta.url), "utf8");
+  const blockAfter = (marker) => {
+    const start = mainTf.indexOf(marker);
+    assert.ok(start >= 0, `${marker} exists`);
+    const end = mainTf.indexOf("\n}", start);
+    assert.ok(end > start, `${marker} block closes`);
+    return mainTf.slice(start, end);
+  };
+  const workflow = blockAfter('resource "cloudflare_workflow" "d1_backup"');
+  assert.doesNotMatch(workflow, /schedules/, "Workflow scheduled triggers require a paid plan");
+  const cronTrigger = blockAfter('resource "cloudflare_workers_cron_trigger" "d1_backup"');
+  assert.match(cronTrigger, /count\s*=\s*local\.backups_enabled \? 1 : 0/);
+  assert.match(cronTrigger, /script_name\s*=\s*cloudflare_workers_script\.dashboard\.script_name/);
+  assert.match(cronTrigger, /cron = "0 4 \* \* \*"/);
+  assert.match(mainTf, /backups_enabled\s*=\s*var\.enable_backups != null \? var\.enable_backups : true/, "backups default on in every environment");
+});
+
 test("entry.mjs and backup-workflow.mjs wire the Workflow class (checked as text; Node has no cloudflare:workers)", () => {
   const entry = readFileSync(new URL("../src/entry.mjs", import.meta.url), "utf8");
   assert.match(entry, /from "\.\/worker\.mjs"/);

@@ -5,9 +5,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough, Readable } from "node:stream";
 import {
-  TOKEN_ITEM, SETTINGS_ITEM, TFE_ITEM, parseSetupArgs, getExistingValues,
+  TOKEN_ITEM, SETTINGS_ITEM, TFE_ITEM, EXPORT_TOKEN_ITEMS, pickD1PermissionGroup, parseSetupArgs, getExistingValues,
   getVaultSnapshot, setEnvLocal, newTfe, promptHidden, runSetup,
 } from "../deploy/setup.mjs";
+
+const EXPORT_PRD_ITEM = EXPORT_TOKEN_ITEMS.prd;
+const EXPORT_STG_ITEM = EXPORT_TOKEN_ITEMS.stg;
 
 // Offline harness: a fake `op`/`gh` exec and a fake Cloudflare fetch.
 // ZERO live op calls happen here; every exec branch is simulated.
@@ -17,11 +20,16 @@ function opError(stderr) {
   return e;
 }
 
-function makeHarness({ snapshot = [], listMode = "ok", values = {}, envFileContent = null, secretList = [], saToken = "SA-TOKEN-SECRET", verify = null } = {}) {
+function makeHarness({ snapshot = [], listMode = "ok", values = {}, envFileContent = null, secretList = [], saToken = "SA-TOKEN-SECRET", verify = null, permissionGroups = [
+  { id: "workers-scripts-edit-fake", name: "Workers Scripts Edit", scopes: ["com.cloudflare.api.account"] },
+  { id: "d1-edit-fake", name: "D1 Edit", scopes: ["com.cloudflare.api.account"] },
+  { id: "d1-read-fake", name: "D1 Read", scopes: ["com.cloudflare.api.account"] },
+] } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "setup-test-"));
   const envFile = join(dir, ".env");
   if (envFileContent !== null) writeFileSync(envFile, envFileContent, "utf8");
   const calls = [];
+  const apiCalls = [];
   const createdItems = [];
   const opRunRefs = [];
   const ghSecrets = [];
@@ -67,16 +75,24 @@ function makeHarness({ snapshot = [], listMode = "ok", values = {}, envFileConte
     if (cmd === "gh" && args[0] === "secret" && args[1] === "list") return secretList.join("\n");
     return "";
   };
-  const fetchFn = async (url) => {
+  const fetchFn = async (url, init = {}) => {
     const u = String(url);
+    const method = init.method || "GET";
+    const body = init.body ? JSON.parse(String(init.body)) : undefined;
+    apiCalls.push({ url: u, method, body });
     const ok = (result) => new Response(JSON.stringify({ success: true, result }), { status: 200 });
     if (u.includes("/zones?name=")) return ok(u.endsWith("=example.com") ? [{ id: "zone-id", name: "example.com", account: { id: "acct" } }] : []);
-    if (u.endsWith("/user/tokens/verify")) return ok(verify ?? { id: "tid", status: "active", not_before: "2026-01-02T00:00:00Z", expires_on: "2027-01-02T00:00:00Z" });
+    if (u.includes("/tokens/permission_groups")) return ok(permissionGroups);
+    if (u.includes("/tokens/verify")) return ok(verify ?? { id: "tid", status: "active", not_before: "2026-01-02T00:00:00Z", expires_on: "2027-01-02T00:00:00Z" });
+    if (method === "POST" && /\/accounts\/[^/]+\/tokens$/.test(u)) {
+      const envSuffix = String(body?.name || "").endsWith("-stg") ? "stg" : "prd";
+      return ok({ id: `export-token-${envSuffix}-id`, name: body?.name, status: "active", value: `fake-export-token-${envSuffix}`, created_on: "2026-01-02T03:04:05Z" });
+    }
     throw new Error(`unexpected fetch ${u}`);
   };
   const logs = [];
   const cleanup = () => rmSync(dir, { recursive: true, force: true });
-  return { dir, envFile, calls, createdItems, opRunRefs, ghSecrets, exec, fetchFn, logs, cleanup, log: (m) => logs.push(String(m)) };
+  return { dir, envFile, calls, apiCalls, createdItems, opRunRefs, ghSecrets, exec, fetchFn, logs, cleanup, log: (m) => logs.push(String(m)) };
 }
 
 function makePrompt(answers = {}, hiddenValue = "CF-TOKEN-SECRET") {
@@ -189,7 +205,7 @@ test("fresh 1password setup: snapshot decides existence, items via --template, s
     assert.equal(r.tokenFromItem, false);
     assert.ok(!h.calls.some((c) => c.line.startsWith("op vault create")), "exit 0 snapshot: never creates a duplicate vault");
     assert.ok(!h.calls.some((c) => c.line.includes("item get")), "no per-item get calls");
-    assert.deepEqual(h.createdItems.map((c) => c.item.title), [TFE_ITEM, TOKEN_ITEM, SETTINGS_ITEM]);
+    assert.deepEqual(h.createdItems.map((c) => c.item.title), [TFE_ITEM, EXPORT_PRD_ITEM, EXPORT_STG_ITEM, TOKEN_ITEM, SETTINGS_ITEM]);
     for (const c of h.createdItems) {
       assert.equal(hasBom(c.bytes), false, "template files are BOM-free");
       assert.equal(existsSync(c.template), false, "template files are deleted");
@@ -198,12 +214,12 @@ test("fresh 1password setup: snapshot decides existence, items via --template, s
     assert.equal(tfeItem.category, "PASSWORD");
     const tfeValue = tfeItem.fields.find((f) => f.id === "password").value;
     JSON.parse(tfeValue);
-    const tokenItem = h.createdItems[1].item;
+    const tokenItem = h.createdItems.find((c) => c.item.title === TOKEN_ITEM).item;
     assert.equal(tokenItem.category, "API_CREDENTIAL");
     assert.deepEqual(Object.fromEntries(tokenItem.fields.map((f) => [f.id, f.value])), {
       credential: "CF-TOKEN-SECRET", hostname: "api.cloudflare.com", validFrom: "2026-01-02", expires: "2027-01-02",
     });
-    const settingsItem = h.createdItems[2].item;
+    const settingsItem = h.createdItems.find((c) => c.item.title === SETTINGS_ITEM).item;
     assert.deepEqual(Object.fromEntries(settingsItem.fields.map((f) => [f.id, f.value])), {
       hostname: "dashboard.example.com", allowed_emails: "a@example.com,b@example.com",
     });
@@ -217,7 +233,7 @@ test("fresh 1password setup: snapshot decides existence, items via --template, s
     assert.doesNotMatch(envText, /CLOUDFLARE_API_TOKEN|TF_ENCRYPTION/);
     assert.ok(promptCalls.some((c) => c.kind === "hidden"));
     const joined = h.logs.join("\n");
-    for (const secret of ["CF-TOKEN-SECRET", "SA-TOKEN-SECRET", tfeValue]) assert.ok(!joined.includes(secret), "secrets are never logged");
+    for (const secret of ["CF-TOKEN-SECRET", "SA-TOKEN-SECRET", tfeValue, "fake-export-token-prd", "fake-export-token-stg"]) assert.ok(!joined.includes(secret), "secrets are never logged");
     assert.ok(!joined.includes("CREATED"), "op create stdout is never printed");
   } finally { h.cleanup(); }
 });
@@ -241,7 +257,7 @@ test("re-run with a missing settings item: token read from its item, dates refre
     assert.equal(h.opRunRefs.length, 1);
     assert.deepEqual(h.opRunRefs[0].lines, [`BOOTSTRAP_TOKEN=op://ai-job-search-bootstrap/${TOKEN_ITEM}/credential`]);
     assert.ok(!h.opRunRefs[0].lines.join(" ").includes("BOOTSTRAP_TFE"), "TF_ENCRYPTION is never read when its item exists");
-    assert.deepEqual(h.createdItems.map((c) => c.item.title), [SETTINGS_ITEM], "token and tfe items are kept");
+    assert.deepEqual(h.createdItems.map((c) => c.item.title), [EXPORT_PRD_ITEM, EXPORT_STG_ITEM, SETTINGS_ITEM], "token and tfe items are kept");
     assert.ok(h.calls.some((c) => c.line.startsWith(`op item edit ${TOKEN_ITEM}`) && c.line.includes("validFrom=2026-01-02") && c.line.includes("expires=2027-01-02")));
   } finally { h.cleanup(); }
 });
@@ -286,7 +302,7 @@ test("token dates: re-run with no not_before and no expires_on skips op item edi
     }));
     assert.equal(r.tokenFromItem, true);
     assert.ok(!h.calls.some((c) => c.line.startsWith(`op item edit ${TOKEN_ITEM}`)), "no dates returned: the token item is not edited, so any manually-set valid from date is preserved");
-    assert.deepEqual(h.createdItems.map((c) => c.item.title), [SETTINGS_ITEM], "the rest of setup still runs");
+    assert.deepEqual(h.createdItems.map((c) => c.item.title), [EXPORT_PRD_ITEM, EXPORT_STG_ITEM, SETTINGS_ITEM], "the rest of setup still runs");
   } finally { h.cleanup(); }
 });
 
@@ -502,4 +518,135 @@ test("--token-item adoption renames an API Credential item and reuses its token;
       argv: ["--source", "1password", "--vault", "ai-job-search-bootstrap", "--token-item", "login-1", "--hostname", "dashboard.example.com", "--emails", "a@example.com", "--repo", "owner/repo"],
     })), /not an API Credential item/);
   } finally { wrongType.cleanup(); }
+});
+
+test("pickD1PermissionGroup: read-flavoured D1 preferred, else any D1, else null", () => {
+  const groups = [
+    { id: "workers-scripts-edit-fake", name: "Workers Scripts Edit" },
+    { id: "d1-edit-fake", name: "D1 Edit" },
+    { id: "d1-read-fake", name: "D1 Read" },
+  ];
+  assert.equal(pickD1PermissionGroup(groups).id, "d1-read-fake");
+  assert.equal(pickD1PermissionGroup([...groups].reverse()).id, "d1-read-fake", "input order does not matter");
+  assert.equal(pickD1PermissionGroup(groups.filter((g) => g.id !== "d1-read-fake")).id, "d1-edit-fake");
+  assert.equal(pickD1PermissionGroup([{ id: "workers-scripts-edit-fake", name: "Workers Scripts Edit" }]), null);
+  assert.equal(pickD1PermissionGroup([]), null);
+  assert.equal(pickD1PermissionGroup(undefined), null);
+});
+
+const exportTokenPosts = (h) => h.apiCalls.filter((c) => c.method === "POST" && c.url.endsWith("/accounts/acct/tokens"));
+
+test("1password setup with neither export item mints both per-env tokens and creates their items", async () => {
+  const h = makeHarness({ snapshot: [] });
+  try {
+    const { prompt } = makePrompt();
+    await runSetup(deps(h, {
+      argv: ["--source", "1password", "--vault", "ai-job-search-bootstrap", "--hostname", "dashboard.example.com", "--emails", "a@example.com", "--repo", "owner/repo", "--keep-service-account"],
+      prompt,
+    }));
+    assert.ok(h.apiCalls.some((c) => c.method === "GET" && c.url.includes("/tokens/permission_groups?per_page=100")), "permission groups are discovered first");
+    const posts = exportTokenPosts(h);
+    assert.equal(posts.length, 2);
+    assert.deepEqual(posts.map((c) => c.body.name), [EXPORT_PRD_ITEM, EXPORT_STG_ITEM]);
+    for (const post of posts) {
+      assert.deepEqual(post.body.policies, [{
+        effect: "allow",
+        permission_groups: [{ id: "d1-read-fake" }],
+        resources: { "com.cloudflare.api.account.acct": "*" },
+      }]);
+    }
+    for (const [title, value] of [[EXPORT_PRD_ITEM, "fake-export-token-prd"], [EXPORT_STG_ITEM, "fake-export-token-stg"]]) {
+      const item = h.createdItems.find((c) => c.item.title === title);
+      assert.ok(item, `${title} item is created`);
+      assert.equal(item.item.category, "API_CREDENTIAL");
+      assert.deepEqual(Object.fromEntries(item.item.fields.map((f) => [f.id, f.value])), {
+        credential: value, hostname: "api.cloudflare.com", validFrom: "2026-01-02",
+      });
+      assert.ok(!h.logs.join("\n").includes(value), "minted values are never logged");
+    }
+  } finally { h.cleanup(); }
+});
+
+test("1password setup with one export item existing mints only the missing env", async () => {
+  const h = makeHarness({ snapshot: [{ title: EXPORT_PRD_ITEM, id: "export-prd", category: "API_CREDENTIAL" }] });
+  try {
+    const { prompt } = makePrompt();
+    await runSetup(deps(h, {
+      argv: ["--source", "1password", "--vault", "ai-job-search-bootstrap", "--hostname", "dashboard.example.com", "--emails", "a@example.com", "--repo", "owner/repo", "--keep-service-account"],
+      prompt,
+    }));
+    const posts = exportTokenPosts(h);
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0].body.name, EXPORT_STG_ITEM);
+    assert.ok(!h.createdItems.some((c) => c.item.title === EXPORT_PRD_ITEM), "the existing prd item is kept untouched");
+    assert.ok(h.createdItems.some((c) => c.item.title === EXPORT_STG_ITEM), "the missing stg item is created");
+  } finally { h.cleanup(); }
+});
+
+test("1password setup with both export items existing mints nothing", async () => {
+  const h = makeHarness({
+    snapshot: [
+      { title: EXPORT_PRD_ITEM, id: "export-prd", category: "API_CREDENTIAL" },
+      { title: EXPORT_STG_ITEM, id: "export-stg", category: "API_CREDENTIAL" },
+    ],
+  });
+  try {
+    const { prompt } = makePrompt();
+    await runSetup(deps(h, {
+      argv: ["--source", "1password", "--vault", "ai-job-search-bootstrap", "--hostname", "dashboard.example.com", "--emails", "a@example.com", "--repo", "owner/repo", "--keep-service-account"],
+      prompt,
+    }));
+    assert.equal(exportTokenPosts(h).length, 0, "no token creation calls");
+    assert.ok(!h.apiCalls.some((c) => c.url.includes("/tokens/permission_groups")), "not even a permission-group lookup");
+    assert.ok(!h.createdItems.some((c) => c.item.title === EXPORT_PRD_ITEM || c.item.title === EXPORT_STG_ITEM), "existing items are kept");
+  } finally { h.cleanup(); }
+});
+
+test("env mode mints missing per-env export tokens and sets both GitHub secrets without printing values", async () => {
+  const h = makeHarness({ envFileContent: "TF_ENCRYPTION='existing-tfe'\n" });
+  try {
+    await runSetup(deps(h, {
+      argv: ["--source", "env", "--hostname", "dashboard.example.com", "--emails", "a@example.com", "--repo", "owner/repo"],
+      env: { CLOUDFLARE_API_TOKEN: "tok" },
+    }));
+    const posts = exportTokenPosts(h);
+    assert.equal(posts.length, 2);
+    assert.deepEqual(posts.map((c) => c.body.name), [EXPORT_PRD_ITEM, EXPORT_STG_ITEM]);
+    for (const [name, value] of [["CLOUDFLARE_D1_EXPORT_TOKEN_PRD", "fake-export-token-prd"], ["CLOUDFLARE_D1_EXPORT_TOKEN_STG", "fake-export-token-stg"]]) {
+      const secret = h.ghSecrets.find((s) => s.name === name);
+      assert.ok(secret, `${name} is set`);
+      assert.equal(secret.input, value);
+      assert.ok(!secret.args.join(" ").includes(value), "the value never sits on argv");
+      assert.ok(!h.logs.join("\n").includes(value), "the minted value is never logged");
+    }
+  } finally { h.cleanup(); }
+});
+
+test("env mode keeps already-set export secrets and persists supplied values without minting", async () => {
+  const kept = makeHarness({
+    envFileContent: "TF_ENCRYPTION='existing-tfe'\n",
+    secretList: ["CLOUDFLARE_D1_EXPORT_TOKEN_PRD", "CLOUDFLARE_D1_EXPORT_TOKEN_STG"],
+  });
+  try {
+    await runSetup(deps(kept, {
+      argv: ["--source", "env", "--hostname", "dashboard.example.com", "--emails", "a@example.com", "--repo", "owner/repo"],
+      env: { CLOUDFLARE_API_TOKEN: "tok" },
+    }));
+    assert.equal(exportTokenPosts(kept).length, 0, "existing secrets need no minting");
+    assert.ok(!kept.ghSecrets.some((s) => s.name.startsWith("CLOUDFLARE_D1_EXPORT_TOKEN")), "existing secrets are not replaced");
+    assert.match(kept.logs.join("\n"), /Keeping the GitHub secret CLOUDFLARE_D1_EXPORT_TOKEN_PRD/);
+  } finally { kept.cleanup(); }
+
+  const supplied = makeHarness({ envFileContent: "TF_ENCRYPTION='existing-tfe'\n" });
+  try {
+    await runSetup(deps(supplied, {
+      argv: ["--source", "env", "--hostname", "dashboard.example.com", "--emails", "a@example.com", "--repo", "owner/repo"],
+      env: { CLOUDFLARE_API_TOKEN: "tok", CLOUDFLARE_D1_EXPORT_TOKEN_PRD: "supplied-prd-fake", CLOUDFLARE_D1_EXPORT_TOKEN_STG: "supplied-stg-fake" },
+    }));
+    assert.equal(exportTokenPosts(supplied).length, 0, "supplied values need no minting");
+    assert.equal(supplied.ghSecrets.find((s) => s.name === "CLOUDFLARE_D1_EXPORT_TOKEN_PRD").input, "supplied-prd-fake");
+    assert.equal(supplied.ghSecrets.find((s) => s.name === "CLOUDFLARE_D1_EXPORT_TOKEN_STG").input, "supplied-stg-fake");
+    const joined = supplied.logs.join("\n");
+    assert.ok(!joined.includes("supplied-prd-fake") && !joined.includes("supplied-stg-fake"), "supplied values are never logged");
+  } finally { supplied.cleanup(); }
 });

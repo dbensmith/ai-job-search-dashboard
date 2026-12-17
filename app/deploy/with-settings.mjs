@@ -16,7 +16,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const NAMES = ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_HOSTNAME", "CLOUDFLARE_ACCESS_ALLOWED_EMAILS"];
-const OPTIONAL = ["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_ACCESS_TEAM_NAME", "TOFU_ALLOW_DESTROY", "TF_ENCRYPTION"];
+const OPTIONAL = ["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_ACCESS_TEAM_NAME", "TOFU_ALLOW_DESTROY", "TF_ENCRYPTION", "CLOUDFLARE_D1_EXPORT_TOKEN_PRD", "CLOUDFLARE_D1_EXPORT_TOKEN_STG"];
 export const ENV_FILE = "1password.env";
 
 /** KEY=VALUE lines; # comments, blank lines, `export `, and single or double quotes are handled. Nothing is executed. */

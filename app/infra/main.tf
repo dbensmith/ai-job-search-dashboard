@@ -100,7 +100,7 @@ variable "worker_bundle" {
 variable "enable_backups" {
   type        = bool
   default     = null
-  description = "Create the daily D1 backup bucket, lifecycle and scheduled Workflow (default: prd only)"
+  description = "Create the daily D1 backup bucket, lifecycle, Workflow and cron trigger (default: every environment)"
 }
 
 variable "d1_export_token" {
@@ -117,7 +117,7 @@ variable "compatibility_date" {
 
 locals {
   is_prd          = var.env == "prd"
-  backups_enabled = var.enable_backups != null ? var.enable_backups : local.is_prd
+  backups_enabled = var.enable_backups != null ? var.enable_backups : true
   script_name     = local.is_prd ? "ai-job-search-dashboard" : "ai-job-search-dashboard-${var.env}"
   label           = local.is_prd ? "" : " (${var.env})"
   team_domain     = var.manage_org ? cloudflare_zero_trust_organization.org[0].auth_domain : var.team_domain
@@ -143,7 +143,7 @@ resource "cloudflare_r2_bucket" "files" {
   }
 }
 
-# Daily D1 SQL dumps land here (prd by default). Kept separate from the pack
+# Daily D1 SQL dumps land here (every environment by default). Kept separate from the pack
 # bucket so an off-site copy (TrueNAS Cloud Sync, docs/records.md) can use a
 # read-only token scoped to dumps only; the pack bucket is rebuildable from git.
 resource "cloudflare_r2_bucket" "backups" {
@@ -277,18 +277,23 @@ resource "cloudflare_workers_script" "dashboard" {
   )
 }
 
-# The daily backup Workflow (04:00 UTC). Runs the D1BackupWorkflow class from
-# the dashboard script; the class exports a SQL dump to the backups bucket.
+# The daily backup Workflow. Runs the D1BackupWorkflow class from the
+# dashboard script; the class exports a SQL dump to the backups bucket.
+# No schedule here: Workflow scheduled triggers require a paid plan, so the
+# Worker cron trigger below starts an instance daily instead (04:00 UTC).
 resource "cloudflare_workflow" "d1_backup" {
   count         = local.backups_enabled ? 1 : 0
   account_id    = var.account_id
   workflow_name = "job-search-d1-backup-${var.env}"
   script_name   = cloudflare_workers_script.dashboard.script_name
   class_name    = "D1BackupWorkflow"
+}
 
-  schedules = [{
-    cron = "0 4 * * *"
-  }]
+resource "cloudflare_workers_cron_trigger" "d1_backup" {
+  count       = local.backups_enabled ? 1 : 0
+  account_id  = var.account_id
+  script_name = cloudflare_workers_script.dashboard.script_name
+  schedules   = [{ cron = "0 4 * * *" }]
 }
 
 # Only reachable on the custom domain, which sits behind Access: no workers.dev URL and no preview URLs.
