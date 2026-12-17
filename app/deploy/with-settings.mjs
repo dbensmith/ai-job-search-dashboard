@@ -38,7 +38,7 @@ export function resolveSettings(env, dotenv, { hasOp }) {
   const child = { ...merged };
   if (merged.OP_VAULT_BOOTSTRAP) {
     // Mixed sources are refused: these would be silently overridden here, or silently used if OP_VAULT_BOOTSTRAP went missing.
-    const both = [...NAMES, "TF_ENCRYPTION"].filter((n) => merged[n]);
+    const both = [...NAMES, "TF_ENCRYPTION", "CLOUDFLARE_D1_EXPORT_TOKEN_PRD", "CLOUDFLARE_D1_EXPORT_TOKEN_STG"].filter((n) => merged[n]);
     if (both.length) return { child, error: `OP_VAULT_BOOTSTRAP is set (1Password), but ${both.join(", ")} ${both.length > 1 ? "are" : "is"} also set (GitHub secrets, app/.env or the environment). Delete ${both.length > 1 ? "them" : "it"}, or unset OP_VAULT_BOOTSTRAP to use plain variables. \`mise run setup\` switches cleanly.` };
     if (!hasOp) return { error: "OP_VAULT_BOOTSTRAP is set but the 1Password CLI (`op`) is missing. Run `mise install` (it installs the pinned, checksummed op)." };
     const files = [ENV_FILE];

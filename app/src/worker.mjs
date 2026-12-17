@@ -86,7 +86,7 @@ export function createWorker({ verifier, fetchFn } = {}) {
   // (deployments without backups). runD1Backup ignores the event payload, so
   // params: {} is sufficient.
   async function scheduled(controller, env = {}) {
-    const workflow = env.D1_BACKUP_WORKFLOW;
+    const workflow = env?.D1_BACKUP_WORKFLOW;
     if (!workflow || typeof workflow.create !== "function") return;
     await workflow.create({ params: {} });
   }

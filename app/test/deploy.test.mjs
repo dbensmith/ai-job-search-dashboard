@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { checkEnv, compatibilityDate, run, DeployError, STATE_BUCKET, envProblems, secretsMode, preflightNames, preflightToken, preflight, planDestroys, redact, parseArgs, planPath, planAndApply, stgHostname, hostFor, recordsItemFor, getVaultSnapshot, storeRecordsCredentials, RECORDS_ITEM, defaultExec, migrateD1, runSpikes, fetchWithTransientRetry } from "../deploy/deploy.mjs";
+import { checkEnv, compatibilityDate, run, DeployError, STATE_BUCKET, envProblems, secretsMode, preflightNames, preflightToken, preflight, planDestroys, redact, secretExtras, makeApi, parseArgs, planPath, planAndApply, stgHostname, hostFor, recordsItemFor, getVaultSnapshot, storeRecordsCredentials, RECORDS_ITEM, defaultExec, migrateD1, runSpikes, fetchWithTransientRetry } from "../deploy/deploy.mjs";
 import { buildAuthHeaders, runSpikeS1, runSpikeS2, parseArgs as parseSpikeArgs, SpikeError } from "../scripts/spike_verify.mjs";
 import { runApply, parseApplyArgs } from "../scripts/apply.mjs";
 
@@ -118,6 +118,50 @@ test("per-environment D1 export tokens forward only to their own env; the legacy
   const set = harness(); const logs = [];
   await run(base(set, { env: { ...env, CLOUDFLARE_D1_EXPORT_TOKEN_PRD: "export-prd-fake" }, log: (m) => logs.push(m) }));
   assert.ok(!logs.join("\n").includes("export-prd-fake"), "the export token is never logged");
+
+  // No raw export token reaches any tofu child process: only the target env's
+  // TF_VAR is set, and wrangler's child env has neither export token.
+  const both = harness();
+  await run(base(both, { env: { ...env,
+    CLOUDFLARE_D1_EXPORT_TOKEN_PRD: "export-prd-fake",
+    CLOUDFLARE_D1_EXPORT_TOKEN_STG: "export-stg-fake",
+    CLOUDFLARE_D1_EXPORT_TOKEN: "export-legacy-fake" } }));
+  for (const c of tofuCmds(both)) {
+    assert.equal(c.env.CLOUDFLARE_D1_EXPORT_TOKEN_PRD, undefined, "raw prd export token never reaches tofu");
+    assert.equal(c.env.CLOUDFLARE_D1_EXPORT_TOKEN_STG, undefined, "raw stg export token never reaches tofu");
+    assert.equal(c.env.CLOUDFLARE_D1_EXPORT_TOKEN, undefined, "legacy shared token never reaches tofu");
+  }
+  assert.equal(tofuCmds(both).at(-1).env.TF_VAR_d1_export_token, "export-prd-fake", "only the target env's token is forwarded");
+  const wranglerEnv = both.cmds.find((c) => c.line.includes("wrangler deploy --dry-run")).env;
+  for (const name of ["CLOUDFLARE_D1_EXPORT_TOKEN_PRD", "CLOUDFLARE_D1_EXPORT_TOKEN_STG", "CLOUDFLARE_D1_EXPORT_TOKEN"]) {
+    assert.equal(wranglerEnv[name], undefined, `${name} never reaches wrangler`);
+  }
+
+  // A failing tofu that echoes every secret is redacted in logs and in the
+  // thrown DeployError (including stdout/stderr the error carries).
+  const secretValues = ["export-prd-fake", "export-stg-fake", "SECRET-TOKEN-123", "tf-encryption-fake"];
+  const noise = `leak ${secretValues.join(" ")}`;
+  const failing = harness();
+  const exec = (cmd, args, opts = {}) => {
+    failing.cmds.push({ line: [cmd, ...args].join(" "), cmd, args: [...args], env: opts.env, opts });
+    if (args.includes("show") && args.includes("-json")) return JSON.stringify({ resource_changes: [] });
+    if (args.includes("state")) return "";
+    if (cmd === "tofu" && args.includes("plan")) return { stdout: `stdout ${noise}`, stderr: `stderr ${noise}`, status: 1 };
+    return "";
+  };
+  const failLogs = []; let caught;
+  await assert.rejects(
+    run(base(failing, { exec, log: (m) => failLogs.push(String(m)), env: { ...env,
+      CLOUDFLARE_D1_EXPORT_TOKEN_PRD: "export-prd-fake",
+      CLOUDFLARE_D1_EXPORT_TOKEN_STG: "export-stg-fake",
+      TF_ENCRYPTION: "tf-encryption-fake" } })),
+    (e) => { caught = e; return e instanceof DeployError; });
+  for (const v of secretValues) {
+    assert.ok(!caught.message.includes(v), `thrown error leaked ${v}`);
+    assert.ok(!String(caught.stderr || "").includes(v), `stderr leaked ${v}`);
+    assert.ok(!String(caught.stdout || "").includes(v), `stdout leaked ${v}`);
+    assert.ok(!failLogs.join("\n").includes(v), `log leaked ${v}`);
+  }
 });
 
 test("parseArgs: defaults to prd, accepts stg (both forms), rejects anything else", () => {
@@ -448,6 +492,34 @@ test("redact removes hostname and emails", () => {
   assert.equal(redact(`${HOST} ${EMAIL} ok`, { host: HOST, emails: [EMAIL] }), "*** *** ok");
 });
 
+test("makeApi: POST sends the method, JSON content type and serialized body; failures name POST", async () => {
+  let seen;
+  const api = makeApi(env, async (url, init) => {
+    seen = { url, init };
+    return new Response(JSON.stringify({ success: true, result: { ok: true } }), { status: 200 });
+  });
+  assert.deepEqual(await api("/accounts/acct/d1/database", { method: "POST", body: { name: "x" } }), { ok: true });
+  assert.equal(seen.url, "https://api.cloudflare.com/client/v4/accounts/acct/d1/database");
+  assert.equal(seen.init.method, "POST");
+  assert.equal(seen.init.headers["Content-Type"], "application/json");
+  assert.equal(seen.init.body, JSON.stringify({ name: "x" }));
+  assert.equal(seen.init.headers.Authorization, `Bearer ${env.CLOUDFLARE_API_TOKEN}`);
+
+  await assert.rejects(
+    makeApi(env, async () => new Response(JSON.stringify({ success: false, errors: [{ message: "nope" }] }), { status: 400 }))("/x", { method: "POST", body: {} }),
+    /Cloudflare API POST \/x failed: nope/);
+});
+
+test("secretExtras: only named secrets of length >= 6 are redaction candidates", () => {
+  assert.deepEqual(secretExtras({
+    CLOUDFLARE_API_TOKEN: "tok",
+    CLOUDFLARE_D1_EXPORT_TOKEN_PRD: "export-prd-fake",
+    CLOUDFLARE_D1_EXPORT_TOKEN_STG: "export-stg-fake",
+    TF_ENCRYPTION: "tf-encryption-fake",
+    UNRELATED: "unrelated-value",
+  }), ["export-prd-fake", "export-stg-fake", "tf-encryption-fake"]);
+});
+
 test("redact removes account, zone, team, vault, hostnames and emails (longest-first)", () => {
   const c = { host: HOST, hostname: HOST, hostStg: STG_HOST, hostnameStg: STG_HOST, hostnames: [HOST, STG_HOST, "stage.example.com"],
     emails: [EMAIL, "you@example.com"], zoneName: ZONE, zoneId: ZONE_ID, account: "acct", teamName: "team", teamDomain: TEAM_DOMAIN,
@@ -635,6 +707,12 @@ test("resolveSettings: both sources at once is an error naming each leftover, in
   assert.match(r.error, /CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCESS_ALLOWED_EMAILS are also set/);
   assert.doesNotMatch(r.error, /CLOUDFLARE_HOSTNAME/); // an empty CI secret counts as unset
   assert.ok(r.child); // the names preflight can still run and report it
+  for (const name of ["CLOUDFLARE_D1_EXPORT_TOKEN_PRD", "CLOUDFLARE_D1_EXPORT_TOKEN_STG"]) {
+    const rr = resolveSettings({ OP_VAULT_BOOTSTRAP: "ops", [name]: "export-token-fake" }, {}, { hasOp: true });
+    assert.match(rr.error, new RegExp(name), `${name} is refused alongside OP_VAULT_BOOTSTRAP`);
+  }
+  const both = resolveSettings({ OP_VAULT_BOOTSTRAP: "ops", CLOUDFLARE_D1_EXPORT_TOKEN_PRD: "prd-fake", CLOUDFLARE_D1_EXPORT_TOKEN_STG: "stg-fake" }, {}, { hasOp: true });
+  assert.match(both.error, /CLOUDFLARE_D1_EXPORT_TOKEN_PRD, CLOUDFLARE_D1_EXPORT_TOKEN_STG are also set/);
 });
 
 // --- spike verification runner (scripts/spike_verify.mjs) ---
@@ -1175,6 +1253,8 @@ test("workflows: env/spikes inputs, stg guard, hostname-stg masking, spikes and 
   assert.ok(wf.includes("inputs.spikes && 'true'"), "spikes passed to the action");
   assert.ok(wf.includes("hostname-stg: ${{ vars.CLOUDFLARE_HOSTNAME_STG }}"));
   assert.ok(wf.includes("(github.event_name == 'workflow_dispatch' && inputs.env || 'prd')"), "concurrency groups by env");
+  assert.ok(wf.includes("d1-export-token-prd: ${{ secrets.CLOUDFLARE_D1_EXPORT_TOKEN_PRD }}"), "prd export token secret passed to the action");
+  assert.ok(wf.includes("d1-export-token-stg: ${{ secrets.CLOUDFLARE_D1_EXPORT_TOKEN_STG }}"), "stg export token secret passed to the action");
 
   const actionYml = readFileSync(new URL("../../.github/actions/dashboard/action.yml", import.meta.url), "utf8");
   assert.match(actionYml, /env:\s*\n\s*description: "Target environment: prd or stg\."/);
@@ -1183,6 +1263,14 @@ test("workflows: env/spikes inputs, stg guard, hostname-stg masking, spikes and 
   assert.ok(actionYml.indexOf("Validate env and spikes inputs") < actionYml.indexOf("Preflight: settings"), "validation runs before any Cloudflare step");
   assert.ok(actionYml.includes("HOSTNAME_STG_: ${{ inputs.hostname-stg }}") && actionYml.includes('"$HOSTNAME_STG_"'), "stg hostname is masked");
   assert.ok((actionYml.match(/CLOUDFLARE_HOSTNAME_STG: \$\{\{ inputs\.hostname-stg \}\}/g) || []).length >= 4, "hostname-stg threaded into preflight, plan/apply and spikes steps");
+
+  const maskStep = actionYml.slice(actionYml.indexOf("Keep the hostname, emails and vault name out of the log"), actionYml.indexOf("Read pinned mise version"));
+  assert.ok(actionYml.includes("d1-export-token-prd:") && actionYml.includes("d1-export-token-stg:"), "both D1 export token inputs are declared");
+  assert.ok(maskStep.includes("D1_EXPORT_PRD_: ${{ inputs.d1-export-token-prd }}"), "prd export token reaches the mask step");
+  assert.ok(maskStep.includes("D1_EXPORT_STG_: ${{ inputs.d1-export-token-stg }}"), "stg export token reaches the mask step");
+  assert.ok(maskStep.includes('"$D1_EXPORT_PRD_"') && maskStep.includes('"$D1_EXPORT_STG_"'), "both export tokens are masked");
+  assert.equal((actionYml.match(/CLOUDFLARE_D1_EXPORT_TOKEN_PRD: \$\{\{ inputs\.d1-export-token-prd \}\}/g) || []).length, 4, "prd export token threaded into all 4 Cloudflare steps");
+  assert.equal((actionYml.match(/CLOUDFLARE_D1_EXPORT_TOKEN_STG: \$\{\{ inputs\.d1-export-token-stg \}\}/g) || []).length, 4, "stg export token threaded into all 4 Cloudflare steps");
   assert.ok(actionYml.includes("mise run preflight-names-stg") && actionYml.includes("mise run preflight-token-stg"));
   assert.ok(actionYml.includes("mise run plan-stg") && actionYml.includes("mise run plan-save-stg") && actionYml.includes("mise run apply-stg --confirm-apply"));
   assert.ok(actionYml.includes("mise run plan\n") || actionYml.includes("mise run plan;"), "prd plan routing stays");

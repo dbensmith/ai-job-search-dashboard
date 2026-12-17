@@ -5,8 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough, Readable } from "node:stream";
 import {
-  TOKEN_ITEM, SETTINGS_ITEM, TFE_ITEM, EXPORT_TOKEN_ITEMS, pickD1PermissionGroup, parseSetupArgs, getExistingValues,
-  getVaultSnapshot, setEnvLocal, newTfe, promptHidden, runSetup,
+  TOKEN_ITEM, SETTINGS_ITEM, TFE_ITEM, EXPORT_TOKEN_ITEMS, EXPORT_TOKEN_VARS, pickD1PermissionGroup, parseSetupArgs, getExistingValues,
+  getVaultSnapshot, setEnvLocal, newTfe, promptHidden, runSetup, mintD1ExportToken, findD1WritePermissionGroup, createOpItem,
 } from "../deploy/setup.mjs";
 
 const EXPORT_PRD_ITEM = EXPORT_TOKEN_ITEMS.prd;
@@ -22,19 +22,22 @@ function opError(stderr) {
 
 function makeHarness({ snapshot = [], listMode = "ok", values = {}, envFileContent = null, secretList = [], saToken = "SA-TOKEN-SECRET", verify = null, permissionGroups = [
   { id: "workers-scripts-edit-fake", name: "Workers Scripts Edit", scopes: ["com.cloudflare.api.account"] },
-  { id: "d1-edit-fake", name: "D1 Edit", scopes: ["com.cloudflare.api.account"] },
+  { id: "d1-metadata-read-fake", name: "D1 Metadata Read", scopes: ["com.cloudflare.api.account"] },
   { id: "d1-read-fake", name: "D1 Read", scopes: ["com.cloudflare.api.account"] },
+  { id: "d1-write-fake", name: "D1 Write", scopes: ["com.cloudflare.api.account"] },
 ] } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "setup-test-"));
   const envFile = join(dir, ".env");
   if (envFileContent !== null) writeFileSync(envFile, envFileContent, "utf8");
   const calls = [];
   const apiCalls = [];
+  const timeline = [];
   const createdItems = [];
   const opRunRefs = [];
   const ghSecrets = [];
   const exec = (cmd, args, opts = {}) => {
     calls.push({ cmd, args: [...args], input: opts.input, line: [cmd, ...args].join(" ") });
+    timeline.push(`exec ${[cmd, ...args].join(" ")}`);
     if (cmd === "op" && args[0] === "item" && args[1] === "list") {
       if (listMode === "duplicate") throw opError(`More than one vault matches ${args[3]}`);
       if (listMode === "auth") throw opError("RequestDelegatedSession: account is not signed in (locked)");
@@ -80,6 +83,7 @@ function makeHarness({ snapshot = [], listMode = "ok", values = {}, envFileConte
     const method = init.method || "GET";
     const body = init.body ? JSON.parse(String(init.body)) : undefined;
     apiCalls.push({ url: u, method, body });
+    timeline.push(`fetch ${method} ${u} ${body?.name || ""}`);
     const ok = (result) => new Response(JSON.stringify({ success: true, result }), { status: 200 });
     if (u.includes("/zones?name=")) return ok(u.endsWith("=example.com") ? [{ id: "zone-id", name: "example.com", account: { id: "acct" } }] : []);
     if (u.includes("/tokens/permission_groups")) return ok(permissionGroups);
@@ -92,7 +96,7 @@ function makeHarness({ snapshot = [], listMode = "ok", values = {}, envFileConte
   };
   const logs = [];
   const cleanup = () => rmSync(dir, { recursive: true, force: true });
-  return { dir, envFile, calls, apiCalls, createdItems, opRunRefs, ghSecrets, exec, fetchFn, logs, cleanup, log: (m) => logs.push(String(m)) };
+  return { dir, envFile, calls, apiCalls, timeline, createdItems, opRunRefs, ghSecrets, exec, fetchFn, logs, cleanup, log: (m) => logs.push(String(m)) };
 }
 
 function makePrompt(answers = {}, hiddenValue = "CF-TOKEN-SECRET") {
@@ -205,7 +209,7 @@ test("fresh 1password setup: snapshot decides existence, items via --template, s
     assert.equal(r.tokenFromItem, false);
     assert.ok(!h.calls.some((c) => c.line.startsWith("op vault create")), "exit 0 snapshot: never creates a duplicate vault");
     assert.ok(!h.calls.some((c) => c.line.includes("item get")), "no per-item get calls");
-    assert.deepEqual(h.createdItems.map((c) => c.item.title), [TFE_ITEM, EXPORT_PRD_ITEM, EXPORT_STG_ITEM, TOKEN_ITEM, SETTINGS_ITEM]);
+    assert.deepEqual(h.createdItems.map((c) => c.item.title), [TFE_ITEM, TOKEN_ITEM, SETTINGS_ITEM, EXPORT_PRD_ITEM, EXPORT_STG_ITEM]);
     for (const c of h.createdItems) {
       assert.equal(hasBom(c.bytes), false, "template files are BOM-free");
       assert.equal(existsSync(c.template), false, "template files are deleted");
@@ -257,7 +261,7 @@ test("re-run with a missing settings item: token read from its item, dates refre
     assert.equal(h.opRunRefs.length, 1);
     assert.deepEqual(h.opRunRefs[0].lines, [`BOOTSTRAP_TOKEN=op://ai-job-search-bootstrap/${TOKEN_ITEM}/credential`]);
     assert.ok(!h.opRunRefs[0].lines.join(" ").includes("BOOTSTRAP_TFE"), "TF_ENCRYPTION is never read when its item exists");
-    assert.deepEqual(h.createdItems.map((c) => c.item.title), [EXPORT_PRD_ITEM, EXPORT_STG_ITEM, SETTINGS_ITEM], "token and tfe items are kept");
+    assert.deepEqual(h.createdItems.map((c) => c.item.title), [SETTINGS_ITEM, EXPORT_PRD_ITEM, EXPORT_STG_ITEM], "token and tfe items are kept");
     assert.ok(h.calls.some((c) => c.line.startsWith(`op item edit ${TOKEN_ITEM}`) && c.line.includes("validFrom=2026-01-02") && c.line.includes("expires=2027-01-02")));
   } finally { h.cleanup(); }
 });
@@ -302,7 +306,7 @@ test("token dates: re-run with no not_before and no expires_on skips op item edi
     }));
     assert.equal(r.tokenFromItem, true);
     assert.ok(!h.calls.some((c) => c.line.startsWith(`op item edit ${TOKEN_ITEM}`)), "no dates returned: the token item is not edited, so any manually-set valid from date is preserved");
-    assert.deepEqual(h.createdItems.map((c) => c.item.title), [EXPORT_PRD_ITEM, EXPORT_STG_ITEM, SETTINGS_ITEM], "the rest of setup still runs");
+    assert.deepEqual(h.createdItems.map((c) => c.item.title), [SETTINGS_ITEM, EXPORT_PRD_ITEM, EXPORT_STG_ITEM], "the rest of setup still runs");
   } finally { h.cleanup(); }
 });
 
@@ -520,16 +524,27 @@ test("--token-item adoption renames an API Credential item and reuses its token;
   } finally { wrongType.cleanup(); }
 });
 
-test("pickD1PermissionGroup: read-flavoured D1 preferred, else any D1, else null", () => {
+test("pickD1PermissionGroup: D1 Write required (Edit fallback), never a read group, account-scoped only", () => {
+  const acct = ["com.cloudflare.api.account"];
   const groups = [
-    { id: "workers-scripts-edit-fake", name: "Workers Scripts Edit" },
-    { id: "d1-edit-fake", name: "D1 Edit" },
-    { id: "d1-read-fake", name: "D1 Read" },
+    { id: "workers-scripts-edit-fake", name: "Workers Scripts Edit", scopes: acct },
+    { id: "d1-metadata-read-fake", name: "D1 Metadata Read", scopes: acct },
+    { id: "d1-read-fake", name: "D1 Read", scopes: acct },
+    { id: "d1-write-fake", name: "D1 Write", scopes: acct },
   ];
-  assert.equal(pickD1PermissionGroup(groups).id, "d1-read-fake");
-  assert.equal(pickD1PermissionGroup([...groups].reverse()).id, "d1-read-fake", "input order does not matter");
-  assert.equal(pickD1PermissionGroup(groups.filter((g) => g.id !== "d1-read-fake")).id, "d1-edit-fake");
-  assert.equal(pickD1PermissionGroup([{ id: "workers-scripts-edit-fake", name: "Workers Scripts Edit" }]), null);
+  assert.equal(pickD1PermissionGroup(groups).id, "d1-write-fake", "D1 Write wins over D1 Metadata Read and D1 Read");
+  assert.equal(pickD1PermissionGroup([...groups].reverse()).id, "d1-write-fake", "input order does not matter");
+  assert.equal(pickD1PermissionGroup(groups.filter((g) => g.id !== "d1-write-fake").concat([{ id: "d1-edit-fake", name: "D1 Edit", scopes: acct }])).id, "d1-edit-fake", "exact D1 Edit is the fallback when D1 Write is absent");
+  assert.equal(pickD1PermissionGroup([
+    { id: "d1-write-zone-fake", name: "D1 Write", scopes: ["com.cloudflare.api.account.zone"] },
+    { id: "d1-edit-fake", name: "D1 Edit", scopes: acct },
+  ]).id, "d1-edit-fake", "non-account-scoped groups are ignored");
+  assert.equal(pickD1PermissionGroup([
+    { id: "d1-write-zone-fake", name: "D1 Write", scopes: ["com.cloudflare.api.account.zone"] },
+  ]), null, "a zone-scoped D1 Write alone is not eligible");
+  assert.equal(pickD1PermissionGroup(groups.filter((g) => g.id === "d1-read-fake" || g.id === "d1-metadata-read-fake")), null, "D1 Read / D1 Metadata Read alone must never be picked");
+  assert.equal(pickD1PermissionGroup([{ id: "d1-custom-write-fake", name: "Custom D1 Write Access", scopes: acct }]).id, "d1-custom-write-fake", "any D1 group mentioning write/edit is the last tier");
+  assert.equal(pickD1PermissionGroup([{ id: "workers-scripts-edit-fake", name: "Workers Scripts Edit", scopes: acct }]), null, "non-D1 groups are ignored");
   assert.equal(pickD1PermissionGroup([]), null);
   assert.equal(pickD1PermissionGroup(undefined), null);
 });
@@ -544,14 +559,15 @@ test("1password setup with neither export item mints both per-env tokens and cre
       argv: ["--source", "1password", "--vault", "ai-job-search-bootstrap", "--hostname", "dashboard.example.com", "--emails", "a@example.com", "--repo", "owner/repo", "--keep-service-account"],
       prompt,
     }));
-    assert.ok(h.apiCalls.some((c) => c.method === "GET" && c.url.includes("/tokens/permission_groups?per_page=100")), "permission groups are discovered first");
+    assert.ok(h.apiCalls.some((c) => c.method === "GET" && c.url.includes("/tokens/permission_groups?name=D1%20Write&scope=com.cloudflare.api.account")), "permission groups are discovered first via the name-filtered query");
+    assert.equal(h.apiCalls.filter((c) => c.url.includes("/tokens/permission_groups")).length, 1, "permission groups are fetched at most once when minting both prd and stg");
     const posts = exportTokenPosts(h);
     assert.equal(posts.length, 2);
     assert.deepEqual(posts.map((c) => c.body.name), [EXPORT_PRD_ITEM, EXPORT_STG_ITEM]);
     for (const post of posts) {
       assert.deepEqual(post.body.policies, [{
         effect: "allow",
-        permission_groups: [{ id: "d1-read-fake" }],
+        permission_groups: [{ id: "d1-write-fake" }],
         resources: { "com.cloudflare.api.account.acct": "*" },
       }]);
     }
@@ -649,4 +665,217 @@ test("env mode keeps already-set export secrets and persists supplied values wit
     const joined = supplied.logs.join("\n");
     assert.ok(!joined.includes("supplied-prd-fake") && !joined.includes("supplied-stg-fake"), "supplied values are never logged");
   } finally { supplied.cleanup(); }
+});
+
+const D1_WRITE_GROUP = { id: "d1-write-fake", name: "D1 Write", scopes: ["com.cloudflare.api.account"] };
+const D1_READ_GROUP = { id: "d1-read-fake", name: "D1 Read", scopes: ["com.cloudflare.api.account"] };
+
+function makeMintApi({ filtered = [], pages = {}, createResult, createError } = {}) {
+  const calls = [];
+  const api = async (path, opts = {}) => {
+    calls.push({ path, opts });
+    if (opts.method === "POST") {
+      if (createError) throw createError;
+      return createResult ?? { id: "tok-id", value: "minted-value-123", created_on: "2026-01-02T03:04:05Z" };
+    }
+    if (path.includes("name=D1%20Write")) {
+      if (filtered instanceof Error) throw filtered;
+      return filtered;
+    }
+    const m = path.match(/[?&]page=(\d+)/);
+    if (m) return pages[m[1]] ?? [];
+    if (path.includes("/tokens/permission_groups")) return [];
+    throw new Error(`unexpected api ${path}`);
+  };
+  return { api, calls };
+}
+
+const nonD1Groups = (n, prefix = "non-d1") => Array.from({ length: n }, (_, i) => ({ id: `${prefix}-${i + 1}`, name: `Workers Scripts ${i + 1}`, scopes: ["com.cloudflare.api.account"] }));
+
+test("mintD1ExportToken: queries ?name=D1%20Write&scope=... first (1 permission-group call)", async () => {
+  const { api, calls } = makeMintApi({ filtered: [D1_READ_GROUP, D1_WRITE_GROUP] });
+  const minted = await mintD1ExportToken("prd", { api, accountId: "acct-123", deployToken: "deploy-secret-123" });
+  assert.equal(minted.value, "minted-value-123");
+  assert.equal(minted.validFrom, "2026-01-02");
+  assert.equal(minted.permissionGroup.id, "d1-write-fake");
+  const pgCalls = calls.filter((c) => c.path.includes("/tokens/permission_groups"));
+  assert.equal(pgCalls.length, 1);
+  assert.ok(pgCalls[0].path.includes("name=D1%20Write&scope=com.cloudflare.api.account"));
+  const post = calls.find((c) => c.opts.method === "POST");
+  assert.deepEqual(post.opts.body.policies, [{ effect: "allow", permission_groups: [{ id: "d1-write-fake" }], resources: { "com.cloudflare.api.account.acct-123": "*" } }]);
+});
+
+test("mintD1ExportToken: reuses a passed permissionGroup without any lookup", async () => {
+  const { api, calls } = makeMintApi({ filtered: [] });
+  const minted = await mintD1ExportToken("stg", { api, accountId: "acct-123", permissionGroup: D1_WRITE_GROUP });
+  assert.equal(minted.permissionGroup.id, "d1-write-fake");
+  assert.equal(calls.filter((c) => c.path.includes("/tokens/permission_groups")).length, 0);
+});
+
+test("mintD1ExportToken: falls back to pagination when the filtered query returns []", async () => {
+  const { api, calls } = makeMintApi({ filtered: [], pages: { 1: nonD1Groups(20), 2: [D1_WRITE_GROUP] } });
+  const minted = await mintD1ExportToken("prd", { api, accountId: "acct-123" });
+  assert.equal(minted.permissionGroup.id, "d1-write-fake");
+  assert.deepEqual(calls.filter((c) => c.path.includes("/tokens/permission_groups")).map((c) => c.path), [
+    "/accounts/acct-123/tokens/permission_groups?name=D1%20Write&scope=com.cloudflare.api.account",
+    "/accounts/acct-123/tokens/permission_groups?per_page=100&page=1",
+    "/accounts/acct-123/tokens/permission_groups?per_page=100&page=2",
+  ]);
+});
+
+test("findD1WritePermissionGroup: pagination terminates on a short page or repeated ids", async () => {
+  const short = makeMintApi({ filtered: [], pages: { 1: nonD1Groups(5), 2: [D1_WRITE_GROUP] } });
+  assert.equal(await findD1WritePermissionGroup(short.api, "acct-123"), null, "a page with < 20 groups ends the walk");
+  assert.equal(short.calls.filter((c) => c.path.includes("/tokens/permission_groups")).length, 2, "page 2 is never fetched after a short page 1");
+
+  const page1 = nonD1Groups(20);
+  const repeated = makeMintApi({ filtered: [], pages: { 1: page1, 2: [...page1], 3: [D1_WRITE_GROUP] } });
+  assert.equal(await findD1WritePermissionGroup(repeated.api, "acct-123"), null, "repeated ids end the walk");
+  assert.deepEqual(repeated.calls.filter((c) => c.path.includes("page=")).map((c) => c.path), [
+    "/accounts/acct-123/tokens/permission_groups?per_page=100&page=1",
+    "/accounts/acct-123/tokens/permission_groups?per_page=100&page=2",
+  ], "page 3 is never fetched when page 2 repeats page 1");
+});
+
+test("mintD1ExportToken: 403 error names Account API Tokens Write + D1 Write, redacts account/deploy token, hints per source", async () => {
+  const accountId = "account-secret-9999";
+  const deployToken = "deploy-secret-9999";
+  for (const [source, hint] of [
+    ["1password", new RegExp(`paste its credential into the 1Password item ${EXPORT_PRD_ITEM}`)],
+    ["env", /set CLOUDFLARE_D1_EXPORT_TOKEN_PRD in the environment \(or app\/\.env\) or as a GitHub secret/],
+  ]) {
+    const createError = new Error(`Cloudflare API POST /accounts/${accountId}/tokens failed: 403 token ${deployToken} forbidden`);
+    const { api } = makeMintApi({ filtered: [D1_WRITE_GROUP], createError });
+    await assert.rejects(mintD1ExportToken("prd", { api, accountId, source, deployToken }), (e) => {
+      assert.match(e.message, /Account API Tokens: Edit \(Account API Tokens Write\)/);
+      assert.match(e.message, /D1: Edit \(D1 Write\)/);
+      assert.match(e.message, hint);
+      assert.ok(!e.message.includes(accountId), `account id redacted (${source})`);
+      assert.ok(!e.message.includes(deployToken), `deploy token redacted (${source})`);
+      return true;
+    });
+  }
+});
+
+test("mintD1ExportToken: throws when no D1 Write group exists or the create response has no value", async () => {
+  const noGroup = makeMintApi({ filtered: [], pages: { 1: [D1_READ_GROUP, { id: "d1-metadata-read-fake", name: "D1 Metadata Read", scopes: ["com.cloudflare.api.account"] }] } });
+  await assert.rejects(mintD1ExportToken("prd", { api: noGroup.api, accountId: "acct-123" }), /no D1 Write permission group found/);
+  const noValue = makeMintApi({ filtered: [D1_WRITE_GROUP], createResult: { id: "tok-id" } });
+  await assert.rejects(mintD1ExportToken("prd", { api: noValue.api, accountId: "acct-123" }), /carried no token value/);
+});
+
+test("1password setup: when minting fails (403), TFE, token and settings items are already saved", async () => {
+  const h = makeHarness({ snapshot: [] });
+  try {
+    const failingFetch = async (url, init = {}) => {
+      if ((init.method || "GET") === "POST" && /\/accounts\/[^/]+\/tokens$/.test(String(url))) {
+        return new Response(JSON.stringify({ success: false, errors: [{ message: `403 forbidden ${init.headers?.Authorization || ""} account acct` }] }), { status: 403 });
+      }
+      return h.fetchFn(url, init);
+    };
+    const { prompt } = makePrompt();
+    await assert.rejects(runSetup(deps(h, {
+      argv: ["--source", "1password", "--vault", "ai-job-search-bootstrap", "--hostname", "dashboard.example.com", "--emails", "a@example.com", "--repo", "owner/repo", "--keep-service-account"],
+      prompt, fetchFn: failingFetch, env: { CLOUDFLARE_API_TOKEN: "deploy-secret-123" },
+    })), (e) => {
+      assert.match(e.message, /Account API Tokens: Edit \(Account API Tokens Write\)/);
+      assert.match(e.message, /D1: Edit \(D1 Write\)/);
+      assert.ok(!e.message.includes("deploy-secret-123"), "deploy token is redacted from the mint failure");
+      return true;
+    });
+    assert.deepEqual(h.createdItems.map((c) => c.item.title), [TFE_ITEM, TOKEN_ITEM, SETTINGS_ITEM], "core items are safely stored before export-token minting is attempted");
+  } finally { h.cleanup(); }
+});
+
+test("1password setup adopts supplied non-op:// export tokens without minting, and mints for op:// refs", async () => {
+  const adopted = makeHarness({ snapshot: [] });
+  try {
+    await runSetup(deps(adopted, {
+      argv: ["--source", "1password", "--vault", "ai-job-search-bootstrap", "--hostname", "dashboard.example.com", "--emails", "a@example.com", "--repo", "owner/repo", "--keep-service-account"],
+      env: { CLOUDFLARE_API_TOKEN: "tok", CLOUDFLARE_D1_EXPORT_TOKEN_PRD: "supplied-prd-secret", CLOUDFLARE_D1_EXPORT_TOKEN_STG: "supplied-stg-secret" },
+    }));
+    assert.equal(exportTokenPosts(adopted).length, 0, "adopted values need no minting");
+    assert.ok(!adopted.apiCalls.some((c) => c.url.includes("/tokens/permission_groups")), "no permission-group lookup when adopting");
+    for (const [title, value] of [[EXPORT_PRD_ITEM, "supplied-prd-secret"], [EXPORT_STG_ITEM, "supplied-stg-secret"]]) {
+      const item = adopted.createdItems.find((c) => c.item.title === title);
+      assert.ok(item, `${title} item is created from the supplied value`);
+      assert.deepEqual(Object.fromEntries(item.item.fields.map((f) => [f.id, f.value])), { credential: value, hostname: "api.cloudflare.com" });
+      assert.ok(!adopted.logs.join("\n").includes(value), "supplied values are never logged");
+    }
+  } finally { adopted.cleanup(); }
+
+  const opRef = makeHarness({ snapshot: [] });
+  try {
+    await runSetup(deps(opRef, {
+      argv: ["--source", "1password", "--vault", "ai-job-search-bootstrap", "--hostname", "dashboard.example.com", "--emails", "a@example.com", "--repo", "owner/repo", "--keep-service-account"],
+      env: { CLOUDFLARE_API_TOKEN: "tok", CLOUDFLARE_D1_EXPORT_TOKEN_PRD: "op://vault/item/credential", CLOUDFLARE_D1_EXPORT_TOKEN_STG: "  op://vault/item/credential  " },
+    }));
+    assert.equal(exportTokenPosts(opRef).length, 2, "op:// references are ignored as values and minted instead");
+    assert.equal(opRef.createdItems.find((c) => c.item.title === EXPORT_PRD_ITEM).item.fields.find((f) => f.id === "credential").value, "fake-export-token-prd");
+  } finally { opRef.cleanup(); }
+});
+
+test("switching env -> 1password deletes D1 export GitHub secrets and app/.env entries", async () => {
+  assert.deepEqual(EXPORT_TOKEN_VARS, ["CLOUDFLARE_D1_EXPORT_TOKEN_PRD", "CLOUDFLARE_D1_EXPORT_TOKEN_STG"]);
+  const h = makeHarness({
+    snapshot: [],
+    envFileContent: "CLOUDFLARE_D1_EXPORT_TOKEN_PRD=old-prd-secret\nCLOUDFLARE_D1_EXPORT_TOKEN_STG=old-stg-secret\nCLOUDFLARE_API_TOKEN=old\n",
+  });
+  try {
+    await runSetup(deps(h, {
+      argv: ["--source", "1password", "--vault", "ai-job-search-bootstrap", "--hostname", "dashboard.example.com", "--emails", "a@example.com", "--repo", "owner/repo", "--keep-service-account"],
+      env: { CLOUDFLARE_API_TOKEN: "tok" },
+    }));
+    for (const name of EXPORT_TOKEN_VARS) {
+      assert.ok(h.calls.some((c) => c.line === `gh secret delete ${name} -R owner/repo`), `${name} is deleted from GitHub secrets`);
+    }
+    const envText = readFileSync(h.envFile, "utf8");
+    assert.doesNotMatch(envText, /CLOUDFLARE_D1_EXPORT_TOKEN_PRD|CLOUDFLARE_D1_EXPORT_TOKEN_STG/);
+  } finally { h.cleanup(); }
+});
+
+test("env mode calls gh secret list at most once and sets core secrets before minting export tokens", async () => {
+  const h = makeHarness({ envFileContent: "" }); // no local TF_ENCRYPTION, no supplied export tokens
+  try {
+    await runSetup(deps(h, {
+      argv: ["--source", "env", "--hostname", "dashboard.example.com", "--emails", "a@example.com", "--repo", "owner/repo"],
+      env: { CLOUDFLARE_API_TOKEN: "tok" },
+    }));
+    assert.equal(h.calls.filter((c) => c.line.startsWith("gh secret list")).length, 1, "one list covers both TF_ENCRYPTION and the export tokens");
+    assert.ok(h.ghSecrets.some((s) => s.name === "TF_ENCRYPTION"), "TF_ENCRYPTION is generated and set when absent everywhere");
+    const coreIdx = h.timeline.findIndex((t) => t.includes("gh secret set CLOUDFLARE_API_TOKEN"));
+    const mintIdx = h.timeline.findIndex((t) => t.startsWith("fetch POST") && t.includes("/accounts/acct/tokens"));
+    assert.ok(coreIdx >= 0 && mintIdx >= 0 && coreIdx < mintIdx, `core secrets (index ${coreIdx}) are set before minting (index ${mintIdx})`);
+    assert.equal(exportTokenPosts(h).length, 2);
+    assert.match(h.logs.join("\n"), /the three settings, TF_ENCRYPTION, and per-environment D1 export tokens/);
+  } finally { h.cleanup(); }
+});
+
+test("createOpItem redacts concealed field values (length >= 6) from op errors", () => {
+  const h = makeHarness();
+  try {
+    const secret = "concealed-secret-12345";
+    const logs = [];
+    const exec = () => {
+      const e = new Error("op item create failed");
+      e.stderr = `boom ${secret} leaked`;
+      e.stdout = `out ${secret}`;
+      e.status = 1;
+      throw e;
+    };
+    assert.throws(() => createOpItem("vault-x", {
+      title: "item-x", category: "API_CREDENTIAL",
+      fields: [
+        { id: "credential", label: "credential", type: "CONCEALED", value: secret },
+        { id: "short", label: "short", type: "CONCEALED", value: "tok" },
+      ],
+    }, { exec, log: (m) => logs.push(String(m)), tmpDir: h.dir }), (e) => {
+      assert.ok(!e.message.includes(secret), "error message is redacted");
+      assert.ok(!String(e.stderr || "").includes(secret), "error stderr is redacted");
+      assert.ok(!String(e.stdout || "").includes(secret), "error stdout is redacted");
+      assert.match(e.message, /boom/);
+      return true;
+    });
+    assert.ok(!logs.join("\n").includes(secret), "logged op output is redacted");
+  } finally { h.cleanup(); }
 });

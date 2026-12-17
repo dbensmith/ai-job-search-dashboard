@@ -193,6 +193,17 @@ export function redact(text, c) {
   return out;
 }
 
+/** Secret values worth redacting from logs and errors. Only values of length >= 6 are included so a short test token
+ * cannot mangle substrings through redact(). */
+export function secretExtras(env = {}) {
+  return [
+    env?.CLOUDFLARE_API_TOKEN,
+    env?.CLOUDFLARE_D1_EXPORT_TOKEN_PRD,
+    env?.CLOUDFLARE_D1_EXPORT_TOKEN_STG,
+    env?.TF_ENCRYPTION,
+  ].filter((v) => typeof v === "string" && v.length >= 6);
+}
+
 const settingsUrl = (env, kind) => `https://github.com/${env.GITHUB_REPOSITORY || "<owner>/<repo>"}/settings/${kind === "secret" ? "secrets" : "variables"}/actions/new`;
 
 /** Step 1 of CI: which settings are missing or malformed, and exactly where to set them. Throws if any. */
@@ -246,7 +257,8 @@ export async function preflightToken(env, { fetchFn = fetch, report = makeReport
     emails: (env.CLOUDFLARE_ACCESS_ALLOWED_EMAILS || "").split(",").map((s) => s.trim()).filter(Boolean),
     zoneName: "", zoneId: "", account: env.CLOUDFLARE_ACCOUNT_ID || "",
     teamName: (env.CLOUDFLARE_ACCESS_TEAM_NAME || "").toLowerCase(), teamDomain: "",
-    vaultBootstrap: env.OP_VAULT_BOOTSTRAP || "", vaultApp: env.OP_VAULT_APP || "" };
+    vaultBootstrap: env.OP_VAULT_BOOTSTRAP || "", vaultApp: env.OP_VAULT_APP || "",
+    extraSecrets: secretExtras(env) };
   const problems = []; const warnings = []; const oks = [];
   const fail = (m) => problems.push(m);
   let zone = null;
@@ -707,6 +719,7 @@ export async function run({ env, fetchFn = fetch, exec = defaultExec, log = cons
   const c = checkEnv(env, envName);
   c.vaultBootstrap = env.OP_VAULT_BOOTSTRAP || c.vaultBootstrap || "";
   c.vaultApp = env.OP_VAULT_APP || c.vaultApp || "";
+  c.extraSecrets = secretExtras(env);
   const api = makeApi(env, fetchFn);
   const notes = [];
   const note = (m) => { const clean = redact(String(m), c); notes.push(clean); log(clean); };
@@ -732,6 +745,15 @@ export async function run({ env, fetchFn = fetch, exec = defaultExec, log = cons
   // is missing, the bootstrap stack creates it with local state, then moves that state into the bucket it created.
   const creds = await r2Credentials(api, env, c.account);
   const tfEnv = { ...env, ...creds, AWS_ENDPOINT_URL_S3: `https://${c.account}.r2.cloudflarestorage.com`, AWS_REGION: "auto", TF_IN_AUTOMATION: "1" };
+  // The per-environment export-only token for the daily D1 backup Workflow is
+  // optional: forward this environment's token (as a sensitive TF_VAR) when
+  // present, never log it. Neither environment's raw export token nor the
+  // legacy shared variable reaches any tofu child process.
+  const d1ExportToken = envName === "stg" ? env.CLOUDFLARE_D1_EXPORT_TOKEN_STG : env.CLOUDFLARE_D1_EXPORT_TOKEN_PRD;
+  delete tfEnv.CLOUDFLARE_D1_EXPORT_TOKEN_PRD;
+  delete tfEnv.CLOUDFLARE_D1_EXPORT_TOKEN_STG;
+  delete tfEnv.CLOUDFLARE_D1_EXPORT_TOKEN;
+  if (d1ExportToken) tfEnv.TF_VAR_d1_export_token = d1ExportToken;
   const tofu = (args, opts = {}) => execLogged(exec, log, "tofu", [`-chdir=${INFRA}`, ...args], { env: tfEnv, ...opts }, c);
   const tofuText = (args, opts = {}) => execText(exec, "tofu", [`-chdir=${INFRA}`, ...args], { env: tfEnv, ...opts }, c);
   const tofuCaptured = (args, opts = {}) => execCaptured(exec, "tofu", [`-chdir=${INFRA}`, ...args], { env: tfEnv, ...opts }, c);
@@ -780,16 +802,15 @@ export async function run({ env, fetchFn = fetch, exec = defaultExec, log = cons
   const vars = { env: envName, account_id: c.account, hostname: c.host, allowed_emails: JSON.stringify(c.emails), manage_org: String(manageOrg), team_name: c.teamName, team_domain: existingDomain,
     zone_id: zone.id, compatibility_date: compatibilityDate(template) };
   Object.assign(tfEnv, Object.fromEntries(Object.entries(vars).map(([k, v]) => [`TF_VAR_${k}`, v])));
-  // The per-environment export-only token for the daily D1 backup Workflow is
-  // optional: forward this environment's token when present, never log it
-  // (OpenTofu also marks the variable sensitive).
-  const d1ExportToken = envName === "stg" ? env.CLOUDFLARE_D1_EXPORT_TOKEN_STG : env.CLOUDFLARE_D1_EXPORT_TOKEN_PRD;
-  if (d1ExportToken) tfEnv.TF_VAR_d1_export_token = d1ExportToken;
 
   if (!apply) {
     // Validates wrangler.toml and the web/ folder the way wrangler would upload them, and writes dist/entry.js for the
     // OpenTofu plan (builds only, deploys nothing).
-    execLogged(exec, log, "npx", ["wrangler", "deploy", "--dry-run", "--outdir", "dist"], { cwd: APP, env: { ...env, WRANGLER_SEND_METRICS: "false" } }, c);
+    const wranglerEnv = { ...env, WRANGLER_SEND_METRICS: "false" };
+    delete wranglerEnv.CLOUDFLARE_D1_EXPORT_TOKEN_PRD;
+    delete wranglerEnv.CLOUDFLARE_D1_EXPORT_TOKEN_STG;
+    delete wranglerEnv.CLOUDFLARE_D1_EXPORT_TOKEN;
+    execLogged(exec, log, "npx", ["wrangler", "deploy", "--dry-run", "--outdir", "dist"], { cwd: APP, env: wranglerEnv }, c);
     tofu(["validate"]);
     tofu(["plan", "-input=false", ...(dryRun ? ["-lock=false"] : []), `-out=${plan}`]);
     const text = redact(tofuText(["show", "-no-color", plan], { capture: true, captureStderr: true }), c);
@@ -917,7 +938,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       hostnames: [hostFor(process.env, "prd"), hostFor(process.env, "stg")].filter(Boolean),
       emails: (process.env.CLOUDFLARE_ACCESS_ALLOWED_EMAILS || "").split(",").map((s) => s.trim()).filter(Boolean),
       account: process.env.CLOUDFLARE_ACCOUNT_ID || "", teamName: (process.env.CLOUDFLARE_ACCESS_TEAM_NAME || "").toLowerCase(),
-      vaultBootstrap: process.env.OP_VAULT_BOOTSTRAP || "", vaultApp: process.env.OP_VAULT_APP || "" };
+      vaultBootstrap: process.env.OP_VAULT_BOOTSTRAP || "", vaultApp: process.env.OP_VAULT_APP || "",
+      extraSecrets: secretExtras(process.env) };
     const message = redact(String(e?.message ?? e), cliC);
     console.error(e instanceof DeployError ? `error: ${message}` : message);
     process.exit(1);

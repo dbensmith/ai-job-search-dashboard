@@ -91,7 +91,7 @@ Every apply now runs the D1 migrations automatically, right after `tofu apply` a
 
 In every environment by default (both `prd` and `stg`, unless `enable_backups` is false) OpenTofu also creates the `job-search-backups-<env>` R2 bucket with a 30-day lifecycle on `backups/` objects, and the Workflow `job-search-d1-backup-<env>`. A Worker cron trigger (cron `0 4 * * *`, 04:00 UTC) starts a Workflow instance daily; the Workflow itself carries no schedule because Workflow scheduled triggers require a paid plan. Each run exports the D1 database through the Cloudflare API, stores the SQL dump at `backups/YYYY-MM-DD.sql` with its SHA-256 in the object metadata, and records the result where `GET /api/backup-status` reads it.
 
-The Workflow needs an **export-only** Cloudflare API token per environment (D1 database export/read for the account; no edit, no other products), and the two environments never share one. `mise run setup` mints a separate token for each environment when missing — in 1Password mode the API Credential items `ai-job-search-cloudflare-d1-export-token-prd` and `ai-job-search-cloudflare-d1-export-token-stg` in the bootstrap vault, in env mode the GitHub secrets `CLOUDFLARE_D1_EXPORT_TOKEN_PRD` and `CLOUDFLARE_D1_EXPORT_TOKEN_STG`. Minting needs **Account API Tokens Write** on the deploy token; without it setup stops and names that fix — or create the token in the dashboard, paste its credential into the item, and re-run setup. `deploy.mjs` forwards only the target environment's token to OpenTofu as `TF_VAR_d1_export_token` and never logs it, so each environment's Worker receives only its own env's token. When an environment's token is unset its bucket, lifecycle, Workflow and cron trigger are still created, but that Worker's daily runs fail loudly until the token is set and that stack is re-applied. Off-site copying of the dumps (TrueNAS Cloud Sync) is documented in [docs/records.md](../docs/records.md).
+The Workflow needs an **export-only** Cloudflare API token per environment, and the two environments never share one. Cloudflare's D1 export API requires **`D1: Edit`** (`D1 Write` in the API) on the account (no other products), because exporting temporarily acquires a write lock; `D1: Read` is rejected. `mise run setup` mints a separate token for each environment when missing — in 1Password mode the API Credential items `ai-job-search-cloudflare-d1-export-token-prd` and `ai-job-search-cloudflare-d1-export-token-stg` in the bootstrap vault, in env mode the GitHub secrets `CLOUDFLARE_D1_EXPORT_TOKEN_PRD` and `CLOUDFLARE_D1_EXPORT_TOKEN_STG`. Minting needs **`Account API Tokens: Edit`** (API: `Account API Tokens Write`) on the deploy token; without it setup stops and names that fix — or create the token in the dashboard, paste its credential into the item, and re-run setup. `app/1password.env` references both items, so `op run` requires both to exist in the bootstrap vault before any `preflight`, `plan` or `apply` task can run: an existing 1Password deployment must re-run `mise run setup --source 1password --keep-service-account`, or create both items manually, before deploying. `deploy.mjs` forwards only the target environment's token to OpenTofu as `TF_VAR_d1_export_token` and never logs it, so each environment's Worker receives only its own env's token. In `env` mode, when an environment's token is unset its bucket, lifecycle, Workflow and cron trigger are still created, but that Worker's daily runs fail loudly until the token is set and that stack is re-applied. Off-site copying of the dumps (TrueNAS Cloud Sync) is documented in [docs/records.md](../docs/records.md).
 
 ## Which scenario am I in?
 
@@ -104,7 +104,9 @@ The Workflow needs an **export-only** Cloudflare API token per environment (D1 d
 | Keeping all settings in 1Password | See [Secrets Management](docs/design/secrets-management.md). Only `OP_SERVICE_ACCOUNT_TOKEN` is stored in GitHub |
 | Not using Actions | Run the same tasks locally with mise, see *Local development* |
 
-Optional repository variables: `CLOUDFLARE_ACCOUNT_ID` (default: the account that owns the zone), `CLOUDFLARE_ACCESS_TEAM_NAME` (only used when the account has no Zero Trust team; must be unused across Cloudflare), `CLOUDFLARE_HOSTNAME_STG` (stg hostname override; default derives `<first-label>-stg.<rest>` from `CLOUDFLARE_HOSTNAME`), `CLOUDFLARE_D1_EXPORT_TOKEN_PRD` / `CLOUDFLARE_D1_EXPORT_TOKEN_STG` (optional per-environment secrets; see *Daily D1 backups* below).
+Optional repository variables: `CLOUDFLARE_ACCOUNT_ID` (default: the account that owns the zone), `CLOUDFLARE_ACCESS_TEAM_NAME` (only used when the account has no Zero Trust team; must be unused across Cloudflare), `CLOUDFLARE_HOSTNAME_STG` (stg hostname override; default derives `<first-label>-stg.<rest>` from `CLOUDFLARE_HOSTNAME`).
+
+Optional repository secrets (env mode): `CLOUDFLARE_D1_EXPORT_TOKEN_PRD` / `CLOUDFLARE_D1_EXPORT_TOKEN_STG` (see *Daily D1 backups* above).
 
 ## State encryption
 
@@ -125,6 +127,8 @@ The link pre-fills eight; add Access: Service Tokens by hand. Workflows has no p
 | 7 | Zone | Workers Routes: Edit |
 | 8 | Zone | DNS: Edit |
 | 9 | Zone | Zone: Read |
+
+**Account, Account API Tokens: Edit** is optional: it is only needed if you want `mise run setup` to auto-mint the per-environment D1 export tokens.
 
 You may narrow the token to your one account and the one zone on the same screen.
 
