@@ -98,7 +98,7 @@ second copy.
 | A5 | Static assets do not count toward Worker requests | Verified | Workers static-assets billing docs | - | - |
 | A6 | Polling fits the 100,000 requests a day | Design rule | Visible tab only, 10s interval backing off to 60s after 5 min unchanged | Phase 1 | A longer interval |
 | A7 | Service-token JWT carries `common_name`; single-header mode exists; certificates rotate every 6 weeks | Verified | Cloudflare Access docs | - | - |
-| A8 | OpenTofu provider 5.29.0 has every resource the design needs (D1, R2 lifecycle, Workflow with `schedules`, cron trigger, account token, `read_service_tokens_from_header`, `same_site_cookie_attribute`, `run_worker_first`) | Verified | Cloudflare provider 5.29.0 schema | - | - |
+| A8 | OpenTofu provider 5.29.0 has every resource the design needs (D1, R2 lifecycle, Workflow with `schedules`, cron trigger, account token, `read_service_tokens_from_header`, `same_site_cookie_attribute`, `run_worker_first`). Workflow `schedules` require Workers Paid, so a free Worker cron trigger (`cloudflare_workers_cron_trigger`) starts the Workflow daily instead | Verified | Cloudflare provider 5.29.0 schema | - | - |
 | A9 | OpenTofu can upload the bundled Worker code, including the Workflow class | Unverified | Spike S3: bundle with Wrangler, upload with OpenTofu, run on `stg` | Phase 0 exit | Wrangler deploys the code; OpenTofu keeps the resources |
 | A10 | A 1Password service account can read one vault, read-only, on the owner's plan | Verified (1Password Families, 1,000 SA reads/day across account, 2026-12-08) | 1Password service-account rate limits; resolved once per session in `scripts/session-setup.sh` | Phase 0 | - |
 | A11 | A Claude cloud session reaches the API through an allowlisted domain and a network secret in single-header mode | Unverified | Spike S4 from one cloud session | Phase 0 exit | Cloud sessions use the Remote Control fallback |
@@ -119,13 +119,15 @@ second copy.
 
 ## Backup & recovery
 
-In `prd` the dashboard Worker runs a scheduled Cloudflare Workflow (`job-search-d1-backup-prd`, cron `0 4 * * *` —
-04:00 UTC daily) that exports the D1 database through the Cloudflare API and stores the SQL dump in the separate
-`job-search-backups-prd` R2 bucket at `backups/YYYY-MM-DD.sql`, with the dump's SHA-256 in the object metadata. Each
-run records `{key, date, completed_at, sha256, size, bookmark}` in D1 (`kv` namespace `system`, key `last_backup`),
-which `GET /api/backup-status` reports; a backup older than 48 hours is stale. OpenTofu applies a 30-day lifecycle
-to `backups/` objects in that bucket, so the R2 copy is a rolling month of dumps — the long-lived history is the
-off-site copy below. `python3 tools/records.py status` prints a warning when the last backup is stale.
+In every environment by default (both `prd` and `stg`, unless `enable_backups` is false) the dashboard Worker owns a
+Cloudflare Workflow (`job-search-d1-backup-<env>`) and an R2 bucket (`job-search-backups-<env>`). A free Worker cron
+trigger (`0 4 * * *` — 04:00 UTC daily) starts a Workflow instance every day; the Workflow itself carries no schedule,
+because Workflow `schedules` require Workers Paid. Each run exports the D1 database through the Cloudflare API and
+stores the SQL dump in that environment's R2 bucket at `backups/YYYY-MM-DD.sql`, with the dump's SHA-256 in the object
+metadata. Each run records `{key, date, completed_at, sha256, size, bookmark}` in D1 (`kv` namespace `system`, key
+`last_backup`), which `GET /api/backup-status` reports; a backup older than 48 hours is stale. OpenTofu applies a
+30-day lifecycle to `backups/` objects in that bucket, so the R2 copy is a rolling month of dumps — the long-lived
+history is the off-site copy below. `python3 tools/records.py status` prints a warning when the last backup is stale.
 
 The pack bucket (`job-search-files-prd`) is deliberately excluded from backups: its contents are rebuildable from
 git with `records.py publish --all`, so backing it up would copy data that is already safe elsewhere.

@@ -40,6 +40,12 @@ inputs:
   tf-encryption:
     description: OpenTofu state and plan encryption key (when op-vault is not set).
     default: ""
+  d1-export-token-prd:
+    description: "Optional D1 export token for prd backups (when op-vault is not set)."
+    default: ""
+  d1-export-token-stg:
+    description: "Optional D1 export token for stg backups (when op-vault is not set)."
+    default: ""
   hostname:
     description: Dashboard hostname (when op-vault is not set).
     default: ""
@@ -101,8 +107,10 @@ runs:
         HOSTNAME_STG_: ${{ inputs.hostname-stg }}
         EMAILS: ${{ inputs.allowed-emails }}
         OP_VAULT: ${{ inputs.op-vault }}
+        D1_EXPORT_PRD_: ${{ inputs.d1-export-token-prd }}
+        D1_EXPORT_STG_: ${{ inputs.d1-export-token-stg }}
       run: |
-        for v in "$HOSTNAME_" "$HOSTNAME_STG_" "$OP_VAULT" ${EMAILS//,/ }; do
+        for v in "$HOSTNAME_" "$HOSTNAME_STG_" "$OP_VAULT" "$D1_EXPORT_PRD_" "$D1_EXPORT_STG_" ${EMAILS//,/ }; do
           [ -n "$v" ] && echo "::add-mask::$v"
         done
         exit 0
@@ -170,6 +178,8 @@ runs:
         OP_SERVICE_ACCOUNT_TOKEN: ${{ inputs.op-vault != '' && inputs.op-service-account-token || '' }}
         CLOUDFLARE_API_TOKEN: ${{ inputs.cloudflare-api-token }}
         TF_ENCRYPTION: ${{ inputs.tf-encryption }}
+        CLOUDFLARE_D1_EXPORT_TOKEN_PRD: ${{ inputs.d1-export-token-prd }}
+        CLOUDFLARE_D1_EXPORT_TOKEN_STG: ${{ inputs.d1-export-token-stg }}
         CLOUDFLARE_HOSTNAME: ${{ inputs.hostname }}
         CLOUDFLARE_HOSTNAME_STG: ${{ inputs.hostname-stg }}
         CLOUDFLARE_ACCESS_ALLOWED_EMAILS: ${{ inputs.allowed-emails }}
@@ -191,6 +201,8 @@ runs:
         OP_SERVICE_ACCOUNT_TOKEN: ${{ inputs.op-vault != '' && inputs.op-service-account-token || '' }}
         CLOUDFLARE_API_TOKEN: ${{ inputs.cloudflare-api-token }}
         TF_ENCRYPTION: ${{ inputs.tf-encryption }}
+        CLOUDFLARE_D1_EXPORT_TOKEN_PRD: ${{ inputs.d1-export-token-prd }}
+        CLOUDFLARE_D1_EXPORT_TOKEN_STG: ${{ inputs.d1-export-token-stg }}
         CLOUDFLARE_HOSTNAME: ${{ inputs.hostname }}
         CLOUDFLARE_HOSTNAME_STG: ${{ inputs.hostname-stg }}
         CLOUDFLARE_ACCESS_ALLOWED_EMAILS: ${{ inputs.allowed-emails }}
@@ -213,6 +225,8 @@ runs:
         OP_SERVICE_ACCOUNT_TOKEN: ${{ inputs.op-vault != '' && inputs.op-service-account-token || '' }}
         CLOUDFLARE_API_TOKEN: ${{ inputs.cloudflare-api-token }}
         TF_ENCRYPTION: ${{ inputs.tf-encryption }}
+        CLOUDFLARE_D1_EXPORT_TOKEN_PRD: ${{ inputs.d1-export-token-prd }}
+        CLOUDFLARE_D1_EXPORT_TOKEN_STG: ${{ inputs.d1-export-token-stg }}
         CLOUDFLARE_HOSTNAME: ${{ inputs.hostname }}
         CLOUDFLARE_HOSTNAME_STG: ${{ inputs.hostname-stg }}
         CLOUDFLARE_ACCESS_ALLOWED_EMAILS: ${{ inputs.allowed-emails }}
@@ -245,6 +259,8 @@ runs:
         OP_SERVICE_ACCOUNT_TOKEN: ${{ inputs.op-vault != '' && inputs.op-service-account-token || '' }}
         CLOUDFLARE_API_TOKEN: ${{ inputs.cloudflare-api-token }}
         TF_ENCRYPTION: ${{ inputs.tf-encryption }}
+        CLOUDFLARE_D1_EXPORT_TOKEN_PRD: ${{ inputs.d1-export-token-prd }}
+        CLOUDFLARE_D1_EXPORT_TOKEN_STG: ${{ inputs.d1-export-token-stg }}
         CLOUDFLARE_HOSTNAME: ${{ inputs.hostname }}
         CLOUDFLARE_HOSTNAME_STG: ${{ inputs.hostname-stg }}
         CLOUDFLARE_ACCESS_ALLOWED_EMAILS: ${{ inputs.allowed-emails }}

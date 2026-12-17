@@ -26,6 +26,8 @@ Both sources at once is an error, never a silent choice. If `OP_VAULT_BOOTSTRAP`
 | `CLOUDFLARE_API_TOKEN` | Cloudflare API token for OpenTofu and Wrangler. You create the first one in the dashboard, since a token can't mint itself. |
 | `CLOUDFLARE_HOSTNAME` | Hostname the dashboard is served on. |
 | `CLOUDFLARE_ACCESS_ALLOWED_EMAILS` | Emails Cloudflare Access lets in. |
+| `CLOUDFLARE_D1_EXPORT_TOKEN_PRD` | Per-environment D1 backup export token for `prd` (optional in env mode; minted by setup or created manually with `D1: Edit` / `D1 Write`). |
+| `CLOUDFLARE_D1_EXPORT_TOKEN_STG` | Per-environment D1 backup export token for `stg` (optional in env mode; minted by setup or created manually with `D1: Edit` / `D1 Write`). |
 | `TF_ENCRYPTION` | OpenTofu state and plan encryption key (one-line JSON). Generated once by setup in both methods and carried over when switching. |
 
 ## Pick your method
@@ -41,15 +43,17 @@ mise install
 mise run setup --source env
 ```
 
-Setup prompts for the three Cloudflare settings and stores them as GitHub secrets, and generates the state encryption key (GitHub secret and `app/.env`). It also removes the `OP_VAULT_BOOTSTRAP` variable, its `.env` line and the `OP_SERVICE_ACCOUNT_TOKEN` secret if they exist.
+Setup prompts for the three Cloudflare settings and stores them as GitHub secrets, and generates the state encryption key (GitHub secret and `app/.env`). It also creates `CLOUDFLARE_D1_EXPORT_TOKEN_PRD` and `CLOUDFLARE_D1_EXPORT_TOKEN_STG` as GitHub secrets, minting each through Cloudflare when missing or carrying it over from the environment or `app/.env`. It removes the `OP_VAULT_BOOTSTRAP` variable, its `.env` line and the `OP_SERVICE_ACCOUNT_TOKEN` secret if they exist.
 
 ### Where each setting lives
 
 | Where | Set once | Set by |
 |---|---|---|
 | Workstation | `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_HOSTNAME`, `CLOUDFLARE_ACCESS_ALLOWED_EMAILS` in `app/.env` (git-ignored) or exported | `mise run setup --source env` / you |
-| CI | the same three plus `TF_ENCRYPTION` as GitHub repository secrets | `mise run setup --source env` |
+| CI | the same three plus `TF_ENCRYPTION` as GitHub repository secrets, and `CLOUDFLARE_D1_EXPORT_TOKEN_PRD` / `CLOUDFLARE_D1_EXPORT_TOKEN_STG` (optional in env mode) | `mise run setup --source env` |
 | Agent sandbox | the same three plus `TF_ENCRYPTION` as environment variables | you |
+
+Setup creates `CLOUDFLARE_D1_EXPORT_TOKEN_PRD` and `CLOUDFLARE_D1_EXPORT_TOKEN_STG` too, minting each via Cloudflare when missing or carrying it from the environment or `app/.env`.
 
 `app/.env` example:
 
@@ -81,20 +85,22 @@ mise run setup --source 1password
 Setup:
 
 1. Creates the deploy vault `OP_VAULT_BOOTSTRAP` (default `ai-job-search-bootstrap`) if it's missing. It holds only the deploy secrets. The records API's consumer credentials live in the app vault `OP_VAULT_APP` (default `ai-job-search`), written after an apply by `mise run records-credentials` and read by agents through `scripts/records-env.sh` ([docs/records.md](../../../docs/records.md)).
-2. Creates three items, so each secret has the item type that fits it:
+2. Creates five items, so each secret has the item type that fits it:
 
    | Item | Type | Fields | On re-run |
    |---|---|---|---|
    | `ai-job-search-cloudflare-deploy-token` | API Credential | `credential` (the token), `hostname` (`api.cloudflare.com`), `valid from` and `expires` read from Cloudflare's token record (`valid from` is the setup date when the token has no start date; `expires` is left empty when it never expires) | Kept, dates refreshed; replaced only when a new token is given |
    | `ai-job-search-deploy-settings` | Secure Note | `hostname`, `allowed_emails` (concealed, so `op` masks them) | Replaced |
    | `ai-job-search-tf-encryption` | Password | `password` (concealed): the generated one-line state key JSON; `notesPlain` says what it is | Never replaced. An older `tf_encryption` field on a pre-split `ai-job-search` item is carried over |
+   | `ai-job-search-cloudflare-d1-export-token-prd` | API Credential | `credential`, `hostname` (`api.cloudflare.com`), `valid from` | Kept; minted only when missing |
+   | `ai-job-search-cloudflare-d1-export-token-stg` | API Credential | `credential`, `hostname` (`api.cloudflare.com`), `valid from` | Kept; minted only when missing |
 
-   Cloudflare API tokens follow one pattern, `ai-job-search-cloudflare-<role>-token` (API Credential items: `credential`, `hostname` = `api.cloudflare.com`, `valid from`, `expires`): `…-deploy-token` above is the OpenTofu/Wrangler token (`CLOUDFLARE_API_TOKEN`). The export-only backup tokens are per-environment and never shared: `ai-job-search-cloudflare-d1-export-token-prd` (`CLOUDFLARE_D1_EXPORT_TOKEN_PRD`) for prd and `ai-job-search-cloudflare-d1-export-token-stg` (`CLOUDFLARE_D1_EXPORT_TOKEN_STG`) for stg. Setup creates a missing item by minting that environment's token through the Cloudflare API, which needs Account API Tokens Write on the deploy token; failing that, create the token in the dashboard, paste its credential into the item, and re-run setup. `app/1password.env` carries both reference lines, so `op run` resolves each environment's own token. Dashboard settings that are not keys (`hostname`, `allowed_emails`) never go on a token item — they live in `ai-job-search-deploy-settings`.
+   Cloudflare API tokens follow one pattern, `ai-job-search-cloudflare-<role>-token` (API Credential items: `credential`, `hostname` = `api.cloudflare.com`, `valid from`, `expires`): `…-deploy-token` above is the OpenTofu/Wrangler token (`CLOUDFLARE_API_TOKEN`). The export-only backup tokens are per-environment and never shared: `ai-job-search-cloudflare-d1-export-token-prd` (`CLOUDFLARE_D1_EXPORT_TOKEN_PRD`) for prd and `ai-job-search-cloudflare-d1-export-token-stg` (`CLOUDFLARE_D1_EXPORT_TOKEN_STG`) for stg. Each needs **`D1: Edit`** (`D1 Write` in the API) on the account and no other products, because the D1 export API temporarily acquires a write lock (`D1: Read` is rejected). Setup creates a missing item by minting that environment's token through the Cloudflare API, which needs **`Account API Tokens: Edit`** (`Account API Tokens Write` in the API) on the deploy token; failing that, create the token in the dashboard, paste its credential into the item, and re-run setup. `app/1password.env` carries both reference lines, so `op run` resolves each environment's own token, and both items must exist in the bootstrap vault before any `preflight`, `plan` or `apply` runs. Dashboard settings that are not keys (`hostname`, `allowed_emails`) never go on a token item — they live in `ai-job-search-deploy-settings`.
 
    `--token-item <name or ID>` adopts an API Credential item you already made for the token by renaming it. Re-runs read the token, hostname and emails from the items, so they ask only for what is missing.
 3. Creates a CI service account with read and write on that vault, and stores its token as the GitHub secret `OP_SERVICE_ACCOUNT_TOKEN` (skip with `--keep-service-account`).
 4. Sets `OP_VAULT_BOOTSTRAP` as a repository variable and in `app/.env`.
-5. Deletes the three Cloudflare GitHub secrets, `TF_ENCRYPTION` and their `app/.env` lines (an existing key is moved into the item first).
+5. Deletes the three Cloudflare GitHub secrets, `TF_ENCRYPTION` and their `app/.env` lines (an existing key is moved into the item first). It also deletes the `CLOUDFLARE_D1_EXPORT_TOKEN_PRD` and `CLOUDFLARE_D1_EXPORT_TOKEN_STG` GitHub secrets and their `app/.env` entries, adopting any supplied non-`op://` value into the matching new item first.
 
 Re-run with `--keep-service-account` to change settings without a new service account. Check with `mise run settings`, then `mise run preflight`. To add a setting, add the field to the item and a line to `app/1password.env`.
 
@@ -112,6 +118,8 @@ The values themselves live only in the vault. `app/1password.env` is committed a
 CLOUDFLARE_API_TOKEN=op://${OP_VAULT_BOOTSTRAP}/ai-job-search-cloudflare-deploy-token/credential
 CLOUDFLARE_HOSTNAME=op://${OP_VAULT_BOOTSTRAP}/ai-job-search-deploy-settings/hostname
 CLOUDFLARE_ACCESS_ALLOWED_EMAILS=op://${OP_VAULT_BOOTSTRAP}/ai-job-search-deploy-settings/allowed_emails
+CLOUDFLARE_D1_EXPORT_TOKEN_PRD=op://${OP_VAULT_BOOTSTRAP}/ai-job-search-cloudflare-d1-export-token-prd/credential
+CLOUDFLARE_D1_EXPORT_TOKEN_STG=op://${OP_VAULT_BOOTSTRAP}/ai-job-search-cloudflare-d1-export-token-stg/credential
 TF_ENCRYPTION=op://${OP_VAULT_BOOTSTRAP}/ai-job-search-tf-encryption/password
 ```
 
@@ -135,6 +143,8 @@ flowchart LR
     TOK["API Credential ai-job-search-cloudflare-deploy-token<br/>token, valid from, expires"]
     ITEM["Secure Note ai-job-search-deploy-settings<br/>hostname, emails"]
     TFE["Password ai-job-search-tf-encryption<br/>TF_ENCRYPTION (JSON, concealed)"]
+    EXP_PRD["API Credential ai-job-search-cloudflare-d1-export-token-prd<br/>D1 export token (prd)"]
+    EXP_STG["API Credential ai-job-search-cloudflare-d1-export-token-stg<br/>D1 export token (stg)"]
   end
   subgraph CF["Cloudflare"]
     R2["R2: encrypted OpenTofu state"]
@@ -147,6 +157,8 @@ flowchart LR
   TOK -- "app/1password.env" --> LOAD
   ITEM -- "app/1password.env" --> LOAD
   TFE -- "app/1password.env" --> LOAD
+  EXP_PRD -- "app/1password.env" --> LOAD
+  EXP_STG -- "app/1password.env" --> LOAD
   TOOLS -- "plan / apply" --> APP
   TOOLS -- "state" --> R2
 ```

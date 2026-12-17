@@ -94,6 +94,8 @@ jobs:
           op-service-account-token: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
           cloudflare-api-token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           tf-encryption: ${{ secrets.TF_ENCRYPTION }}
+          d1-export-token-prd: ${{ secrets.CLOUDFLARE_D1_EXPORT_TOKEN_PRD }}
+          d1-export-token-stg: ${{ secrets.CLOUDFLARE_D1_EXPORT_TOKEN_STG }}
           hostname: ${{ secrets.CLOUDFLARE_HOSTNAME || vars.CLOUDFLARE_HOSTNAME }}
           hostname-stg: ${{ vars.CLOUDFLARE_HOSTNAME_STG }}
           allowed-emails: ${{ secrets.CLOUDFLARE_ACCESS_ALLOWED_EMAILS || vars.CLOUDFLARE_ACCESS_ALLOWED_EMAILS }}

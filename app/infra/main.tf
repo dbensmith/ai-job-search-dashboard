@@ -107,7 +107,7 @@ variable "d1_export_token" {
   type        = string
   default     = ""
   sensitive   = true
-  description = "Export-only Cloudflare API token for the daily D1 backup Workflow"
+  description = "D1-scoped (D1: Edit / D1 Write) Cloudflare API token for the daily D1 backup Workflow"
 }
 
 variable "compatibility_date" {
@@ -251,8 +251,8 @@ resource "cloudflare_workers_script" "dashboard" {
     }
   }
 
-  # Backup bindings are conditional (concat) so stg without backups, and a prd
-  # deploy before the export-only token is minted, still validate and apply.
+  # Backup bindings are conditional (concat) so an environment with backups
+  # disabled, or a deploy before its export token is set, still validate and apply.
   # The Workflow binding passes the workflow name as a plain string: referring
   # to cloudflare_workflow.d1_backup.workflow_name here would be circular,
   # because that resource's script_name depends on this script.
@@ -294,6 +294,8 @@ resource "cloudflare_workers_cron_trigger" "d1_backup" {
   account_id  = var.account_id
   script_name = cloudflare_workers_script.dashboard.script_name
   schedules   = [{ cron = "0 4 * * *" }]
+
+  depends_on = [cloudflare_workflow.d1_backup]
 }
 
 # Only reachable on the custom domain, which sits behind Access: no workers.dev URL and no preview URLs.
