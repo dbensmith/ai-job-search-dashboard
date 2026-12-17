@@ -100,7 +100,7 @@ variable "worker_bundle" {
 variable "enable_backups" {
   type        = bool
   default     = null
-  description = "Create the daily D1 backup bucket, lifecycle and scheduled Workflow (default: prd only)"
+  description = "Create the daily D1 backup bucket, lifecycle, Workflow and cron trigger (default: every environment)"
 }
 
 variable "d1_export_token" {
@@ -117,7 +117,7 @@ variable "compatibility_date" {
 
 locals {
   is_prd          = var.env == "prd"
-  backups_enabled = var.enable_backups != null ? var.enable_backups : local.is_prd
+  backups_enabled = var.enable_backups != null ? var.enable_backups : true
   script_name     = local.is_prd ? "ai-job-search-dashboard" : "ai-job-search-dashboard-${var.env}"
   label           = local.is_prd ? "" : " (${var.env})"
   team_domain     = var.manage_org ? cloudflare_zero_trust_organization.org[0].auth_domain : var.team_domain
@@ -143,7 +143,7 @@ resource "cloudflare_r2_bucket" "files" {
   }
 }
 
-# Daily D1 SQL dumps land here (prd by default). Kept separate from the pack
+# Daily D1 SQL dumps land here (every environment by default). Kept separate from the pack
 # bucket so an off-site copy (TrueNAS Cloud Sync, docs/records.md) can use a
 # read-only token scoped to dumps only; the pack bucket is rebuildable from git.
 resource "cloudflare_r2_bucket" "backups" {

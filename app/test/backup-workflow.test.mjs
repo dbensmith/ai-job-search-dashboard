@@ -337,6 +337,7 @@ test("infra: backup Workflow carries no schedule; the Worker cron trigger carrie
   assert.match(cronTrigger, /count\s*=\s*local\.backups_enabled \? 1 : 0/);
   assert.match(cronTrigger, /script_name\s*=\s*cloudflare_workers_script\.dashboard\.script_name/);
   assert.match(cronTrigger, /cron = "0 4 \* \* \*"/);
+  assert.match(mainTf, /backups_enabled\s*=\s*var\.enable_backups != null \? var\.enable_backups : true/, "backups default on in every environment");
 });
 
 test("entry.mjs and backup-workflow.mjs wire the Workflow class (checked as text; Node has no cloudflare:workers)", () => {
