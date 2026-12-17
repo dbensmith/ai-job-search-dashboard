@@ -144,6 +144,25 @@ You may narrow the token to your one account and the one zone on the same screen
 
 Everything fits the Cloudflare free tier: Workers static assets (free and unlimited requests), Access (up to 50 users), a custom domain on a free zone, R2 (10 GB).
 
+### Bot Fight Mode (Free plan)
+
+Bot Fight Mode is a zone-wide bot setting (dashboard Bot settings; API `bot_management.fight_mode`). This stack does not manage it in OpenTofu, and the deploy workflow does not change it. On the Free plan it applies to the whole zone, every proxied hostname, and cannot be scoped to exempt just the dashboard hostname. WAF skip and custom rules do not bypass it on the Free plan. Check the current Cloudflare documentation for the latest Free-plan details before relying on this.
+
+It acts at the edge, before Cloudflare Access and before the Worker or origin. A `managed_challenge` therefore fails automated, API-style requests outright (HTTP 403 with a `cf-mitigated: challenge` response header). The request never reaches Access, so service-token headers cannot help. A browser can pass the challenge; a script or CI runner making non-browser requests (for example Node fetch) cannot.
+
+This hits non-browser automation in general: CI verification spikes and post-apply probes, records API clients using service tokens, and uptime or synthetic monitors. The symptom is an authenticated request that should pass Access returning 403 with `cf-mitigated: challenge`. An Access failure does not carry that header, and a managed WAF block is a separate control; treat the header as the sign that Bot Fight Mode intervened first.
+
+| Choice | Trade-off |
+| --- | --- |
+| Keep Bot Fight Mode on | Scanner and automation noise is challenged early at the edge, zone-wide, so less junk reaches Access and origins. Legitimate automation against a custom domain on that zone can be blocked indistinguishably, including this stack's own CI verification. |
+| Turn Bot Fight Mode off | Service-token clients (the spikes and records API) can reach Access as designed. The cost is zone-wide, not dashboard-only: every proxied hostname on the zone loses the early bot challenge, so scanner probes reach the next layers and origins more often, with more origin load, log noise, and scraping or enumeration surface. This is a zone-owner decision affecting any other sites sharing the zone. |
+
+Without Bot Fight Mode, the other controls on the zone still operate as configured: Cloudflare Access on the dashboard hostname is still the front door (this stack's Access application and policies are unchanged), along with the managed WAF rulesets, L7 DDoS protection, Browser Integrity Check, security level, and crawler or AI-bot controls where configured. Bot Fight Mode was never the control that decides who may sign in.
+
+Alternatives are to accept manual or browser-only verification while keeping Bot Fight Mode on, to isolate the dashboard on its own zone so the setting is scoped to that zone (extra operational overhead), or to use a paid plan with finer bot controls. For paid plans, check the current Cloudflare documentation for what can and cannot be bypassed; do not assume a bypass exists.
+
+Pre-flight: before running CI spikes or other API automation against a custom domain, confirm the Bot Fight Mode state for the zone. If probes return 403 with `cf-mitigated: challenge`, that setting, not the Worker, Access policy, or token, is the blocker.
+
 ## Rollback
 
 Revert the commit and apply; OpenTofu owns the Worker, so a dashboard change is undone by the next apply. The data lives in the tracker CSV files, never in Cloudflare.
