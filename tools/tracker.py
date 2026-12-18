@@ -117,11 +117,15 @@ def is_recorded_at(value) -> bool:
     """True for an ISO 8601 UTC timestamp (the recorded_at format)."""
     if not isinstance(value, str) or not RECORDED_AT_RE.fullmatch(value):
         return False
+    return recorded_key(value) is not None
+
+
+def recorded_key(value: str):
+    """A recorded stamp as a comparable datetime, or None when unparseable."""
     try:
-        datetime.fromisoformat(value.replace("Z", "+00:00"))
-        return True
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
     except ValueError:
-        return False
+        return None
 
 
 def is_date(value) -> bool:
@@ -217,7 +221,11 @@ def next_recorded_at(rows: list) -> str:
     """The stamp for a new append: now in UTC, never earlier than an existing stamp."""
     now = utcnow()
     stamps = [str(r.get("recorded_at", "") or "").strip() for r in rows if isinstance(r, dict)]
-    return max([now] + [s for s in stamps if is_recorded_at(s)])
+    stamps = [s for s in stamps if is_recorded_at(s)]
+    if not stamps:
+        return now
+    latest = max(stamps, key=recorded_key)
+    return now if recorded_key(now) >= recorded_key(latest) else latest
 
 
 def append_order_errors(rows: list) -> list:
@@ -229,7 +237,7 @@ def append_order_errors(rows: list) -> list:
     but never later than today.
     """
     errs = []
-    last = ""
+    last = None
     for row in in_append_order(rows):
         if not isinstance(row, dict):
             continue
@@ -238,14 +246,15 @@ def append_order_errors(rows: list) -> list:
         stamp = str(row.get("recorded_at", "") or "").strip()
         on = str(row.get("date", "") or "").strip()
         if stamp:
+            key = recorded_key(stamp)
             if not is_recorded_at(stamp):
                 errs.append(f"{where}: {rid}: recorded_at {stamp!r} must be an ISO 8601 UTC timestamp "
                             f"(YYYY-MM-DDTHH:MM:SSZ)")
-            elif last and stamp < last:
+            elif last is not None and key < last[0]:
                 errs.append(f"{where}: {rid}: recorded_at {stamp} is earlier than the previous append's "
-                            f"{last} (recorded order must not go backwards)")
+                            f"{last[1]} (recorded order must not go backwards)")
             else:
-                last = stamp
+                last = (key, stamp)
         if is_date(on) and on > today():
             errs.append(f"{where}: {rid}: occurred date {on} is in the future (today is {today()})")
     return errs
@@ -608,15 +617,15 @@ def export_md(roles: list) -> str:
 
 # ---------------------------------------------------------------- appending
 
-def _normalize_item(item: dict, *, recorded_at: str = "") -> dict:
+def _normalize_item(item: dict, *, stamp: str = "") -> dict:
     row = {}
     for column in EVENT_COLUMNS:
         value = item.get(column, "")
         row[column] = "" if value is None else str(value)
     if not row["id"] and item.get("rid") is not None:
         row["id"] = str(item["rid"])
-    if recorded_at:
-        row["recorded_at"] = recorded_at
+    if stamp:
+        row["recorded_at"] = stamp
     seq = item.get("seq")
     if isinstance(seq, int) and not isinstance(seq, bool):
         row["seq"] = seq
@@ -650,7 +659,7 @@ def append_events(path: Path, items: list, *, trigger_report: bool = True) -> li
     stamp = next_recorded_at(rows)
     new_rows = []
     for item in items:
-        row = _normalize_item(item, recorded_at=stamp)
+        row = _normalize_item(item, stamp=stamp)
         row["_line"] = len(rows) + len(new_rows) + 2
         new_rows.append(row)
     merged = rows + new_rows
