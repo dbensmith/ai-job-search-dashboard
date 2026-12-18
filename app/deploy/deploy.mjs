@@ -66,9 +66,15 @@ export function hostFor(env, envName = "prd") {
   return (env.CLOUDFLARE_HOSTNAME || "").toLowerCase();
 }
 
-/** The 1Password records-consumer item for an environment. */
+/** The 1Password records-consumer item for an environment (always environment-suffixed). */
 export function recordsItemFor(envName = "prd") {
-  return envName === "stg" ? "ai-job-search-records-stg" : "ai-job-search-records";
+  return `ai-job-search-records-${envName}`;
+}
+
+/** The 1Password app vault for an environment: a per-env override, else OP_VAULT_APP, else a generic default. */
+export function recordsVaultFor(env, envName = "prd") {
+  if (envName === "stg" && env?.OP_VAULT_APP_STG) return env.OP_VAULT_APP_STG;
+  return env?.OP_VAULT_APP || (envName === "stg" ? "ai-job-search-stg" : "ai-job-search");
 }
 
 function resolveEnvName(envNameOrOpts, fallback = "prd") {
@@ -892,19 +898,20 @@ export async function planAndApply(opts = {}) {
   return run({ ...opts, apply: true, planAndApply: false });
 }
 
-export const RECORDS_ITEM = "ai-job-search-records";
+export const RECORDS_ITEM = recordsItemFor("prd");
 
 /**
- * After an apply: store the records API's consumer credentials in 1Password, in the app vault OP_VAULT_APP (default
- * ai-job-search, created if missing), never in the deploy vault. One API Credential item, RECORDS_ITEM: the hostname,
+ * After an apply: store the records API's consumer credentials in 1Password, in the app vault for that
+ * environment (OP_VAULT_APP_STG for stg when set, else OP_VAULT_APP; default ai-job-search[-stg]),
+ * never in the deploy vault. One API Credential item, RECORDS_ITEM: the hostname,
  * the Access service token's client id (username) and secret (credential, read from the encrypted OpenTofu state),
  * and its valid-from and expiry dates from Cloudflare. An older copy is archived. Never logs a secret.
  */
 export async function storeRecordsCredentials({ env, fetchFn = fetch, exec = defaultExec, log = console.log, envName = "prd", writeFile = writeFileSync, removeFile = (p) => rmSync(p, { force: true }), tmpDir = tmpdir() }) {
   const c = checkEnv(env, envName);
-  const vault = env.OP_VAULT_APP || "ai-job-search";
+  const vault = recordsVaultFor(env, envName);
   if (vault === (env.OP_VAULT_BOOTSTRAP || "ai-job-search-bootstrap")) throw new DeployError("OP_VAULT_APP must differ from OP_VAULT_BOOTSTRAP: agents read the app vault and must never see the deploy token.");
-  c.vaultBootstrap = env.OP_VAULT_BOOTSTRAP || ""; c.vaultApp = env.OP_VAULT_APP || "";
+  c.vaultBootstrap = env.OP_VAULT_BOOTSTRAP || ""; c.vaultApp = vault;
   const api = makeApi(env, fetchFn);
   let zone;
   try { zone = await findZone(api, c.host); } catch (e) { const err = new DeployError(redact(String(e?.message || e), c)); if (typeof e?.status === "number") err.status = e.status; throw err; }
@@ -976,7 +983,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       hostnames: [hostFor(process.env, "prd"), hostFor(process.env, "stg")].filter(Boolean),
       emails: (process.env.CLOUDFLARE_ACCESS_ALLOWED_EMAILS || "").split(",").map((s) => s.trim()).filter(Boolean),
       account: process.env.CLOUDFLARE_ACCOUNT_ID || "", teamName: (process.env.CLOUDFLARE_ACCESS_TEAM_NAME || "").toLowerCase(),
-      vaultBootstrap: process.env.OP_VAULT_BOOTSTRAP || "", vaultApp: process.env.OP_VAULT_APP || "",
+      vaultBootstrap: process.env.OP_VAULT_BOOTSTRAP || "", vaultApp: process.env.OP_VAULT_APP || process.env.OP_VAULT_APP_STG || "",
       extraSecrets: secretExtras(process.env) };
     const message = redact(String(e?.message ?? e), cliC);
     console.error(e instanceof DeployError ? `error: ${message}` : message);

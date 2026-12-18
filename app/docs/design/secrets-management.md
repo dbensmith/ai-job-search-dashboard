@@ -84,7 +84,7 @@ mise run setup --source 1password
 
 Setup:
 
-1. Creates the deploy vault `OP_VAULT_BOOTSTRAP` (default `ai-job-search-bootstrap`) if it's missing. It holds only the deploy secrets. The records API's consumer credentials live in the app vault `OP_VAULT_APP` (default `ai-job-search`), written after an apply by `mise run records-credentials` and read by agents through `scripts/records-env.sh` ([docs/records.md](../../../docs/records.md)).
+1. Creates the deploy vault `OP_VAULT_BOOTSTRAP` (default `ai-job-search-bootstrap`) if it's missing. It holds only the deploy secrets. The records API's consumer credentials live in per-environment app vaults (`OP_VAULT_APP` for prd, `OP_VAULT_APP_STG` for stg; defaults `ai-job-search` / `ai-job-search-stg`), written after an apply by `mise run records-credentials` / `records-credentials-stg` and read by agents through `scripts/records-env.sh` ([docs/records.md](../../../docs/records.md)).
 2. Creates five items, so each secret has the item type that fits it:
 
    | Item | Type | Fields | On re-run |

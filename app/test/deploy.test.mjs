@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import { checkEnv, compatibilityDate, run, DeployError, STATE_BUCKET, envProblems, secretsMode, preflightNames, preflightToken, preflight, planDestroys, redact, secretExtras, makeApi, parseArgs, planPath, planAndApply, stgHostname, hostFor, recordsItemFor, getVaultSnapshot, storeRecordsCredentials, RECORDS_ITEM, defaultExec, migrateD1, runSpikes, fetchWithTransientRetry } from "../deploy/deploy.mjs";
+import { checkEnv, compatibilityDate, run, DeployError, STATE_BUCKET, envProblems, secretsMode, preflightNames, preflightToken, preflight, planDestroys, redact, secretExtras, makeApi, parseArgs, planPath, planAndApply, stgHostname, hostFor, recordsItemFor, recordsVaultFor, getVaultSnapshot, storeRecordsCredentials, RECORDS_ITEM, defaultExec, migrateD1, runSpikes, fetchWithTransientRetry } from "../deploy/deploy.mjs";
 import { buildAuthHeaders, runSpikeS1, runSpikeS2, parseArgs as parseSpikeArgs, SpikeError } from "../scripts/spike_verify.mjs";
 import { runApply, parseApplyArgs } from "../scripts/apply.mjs";
 
@@ -189,9 +189,14 @@ test("stg hostname: derived one label deep, overridable, validated and redacted"
   assert.deepEqual(envProblems({ ...env, CLOUDFLARE_HOSTNAME_STG: "https://bad.example.com" }).map((p) => p.name), ["CLOUDFLARE_HOSTNAME_STG"]);
   assert.deepEqual(envProblems({ ...env, CLOUDFLARE_HOSTNAME_STG: "stage.example.com" }), []);
   assert.throws(() => checkEnv({ ...env, CLOUDFLARE_HOSTNAME_STG: "bad host" }, "stg"), /CLOUDFLARE_HOSTNAME_STG/);
-  assert.equal(recordsItemFor("prd"), "ai-job-search-records");
+  assert.equal(recordsItemFor("prd"), "ai-job-search-records-prd");
   assert.equal(recordsItemFor("stg"), "ai-job-search-records-stg");
   assert.equal(recordsItemFor(), RECORDS_ITEM);
+  assert.equal(recordsVaultFor({ OP_VAULT_APP: "app-prd" }), "app-prd");
+  assert.equal(recordsVaultFor({ OP_VAULT_APP: "app-prd", OP_VAULT_APP_STG: "app-stg" }, "stg"), "app-stg");
+  assert.equal(recordsVaultFor({ OP_VAULT_APP: "app-prd" }, "stg"), "app-prd", "stg falls back to OP_VAULT_APP");
+  assert.equal(recordsVaultFor({}, "stg"), "ai-job-search-stg");
+  assert.equal(recordsVaultFor({}), "ai-job-search");
   const c = checkEnv({ ...env, CLOUDFLARE_HOSTNAME_STG: "stage.example.com" }, "stg");
   assert.equal(redact(`stage.example.com ${HOST} ${EMAIL}`, c), "*** *** ***", "both hostnames redact");
 });
@@ -855,12 +860,14 @@ test("records-credentials: stores the service token as an API Credential in the 
   assert.ok(h.calls.find((c) => c.line.startsWith("tofu") && c.line.includes("init")).line.includes(`-backend-config=bucket=${STATE_BUCKET}`));
 });
 
-test("records-credentials stg: uses the -stg item and hostname; a duplicate vault fails fast", async () => {
+test("records-credentials stg: uses the -stg item, the stg vault override and hostname; a duplicate vault fails fast", async () => {
   const h = recordsHarness({ listMode: "ok", snapshot: [{ title: "ai-job-search-records-stg", id: "1" }] });
-  const r = await storeRecordsCredentials({ env: { ...env, OP_VAULT_APP: "app-vault" }, exec: h.exec, fetchFn: h.fetchFn, log: h.log, writeFile: h.writeFile, removeFile: h.removeFile, envName: "stg" });
+  const r = await storeRecordsCredentials({ env: { ...env, OP_VAULT_APP: "app-vault-prd", OP_VAULT_APP_STG: "app-vault-stg" }, exec: h.exec, fetchFn: h.fetchFn, log: h.log, writeFile: h.writeFile, removeFile: h.removeFile, envName: "stg" });
+  assert.equal(r.vault, "app-vault-stg");
   assert.equal(r.item, "ai-job-search-records-stg");
   assert.ok(!h.calls.some((c) => c.line.startsWith("op vault create")), "snapshot exit 0: no vault create");
   assert.ok(h.calls.some((c) => c.line.includes("item delete ai-job-search-records-stg")), "the older stg copy is archived");
+  assert.ok(h.calls.some((c) => c.line.startsWith("op item create --vault app-vault-stg")), "written to the stg vault");
   assert.equal(h.created[0].item.title, "ai-job-search-records-stg");
   assert.equal(h.created[0].item.fields.find((f) => f.id === "hostname").value, "dashboard-stg.example.com");
 
