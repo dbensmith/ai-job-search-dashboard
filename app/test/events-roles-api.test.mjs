@@ -167,6 +167,35 @@ test("GET /api/events orders by (date, seq) and honours id/since_seq/limit/head_
   assert.match(head.headers.get("content-type"), /^application\/json/);
 });
 
+test("recorded_at is server-stamped, kept when sent, and orders events on request", async () => {
+  const { env, worker, browser, service } = await setup();
+  const posted = await postEvents(worker, env, service, {
+    expect_head_seq: 0,
+    rows: [
+      ev({ date: "2026-01-03", id: "acme_role", recorded_at: "2020-01-01T00:00:00Z" }),
+      ev({ date: "2026-01-01", id: "beta_role", company: "Beta", role: "Analyst" }),
+    ],
+  });
+  assert.equal(posted.status, 200);
+  const kept = await env.DB.prepare("SELECT recorded_at FROM events WHERE seq = 1").first();
+  assert.equal(kept.recorded_at, "2020-01-01T00:00:00Z", "a sent recorded_at is kept");
+  const stamped = await env.DB.prepare("SELECT recorded_at FROM events WHERE seq = 2").first();
+  assert.match(stamped.recorded_at, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/, "the server stamps a missing one");
+
+  const occurred = await (await worker.fetch(request("/api/events", { token: browser }), env)).json();
+  assert.deepEqual(occurred.events.map((e) => e.seq), [2, 1], "occurred order is the default");
+  const recorded = await (await worker.fetch(request("/api/events?order=recorded", { token: browser }), env)).json();
+  assert.deepEqual(recorded.events.map((e) => e.seq), [1, 2], "recorded order on request");
+  assert.equal(recorded.events[0].recorded_at, "2020-01-01T00:00:00Z");
+
+  const badStamp = await postEvents(worker, env, service, { expect_head_seq: 2, rows: [ev({ recorded_at: "yesterday" })] });
+  assert.equal(badStamp.status, 400);
+  assert.equal((await badStamp.json()).error, "invalid_event");
+  const badOrder = await worker.fetch(request("/api/events?order=bogus", { token: browser }), env);
+  assert.equal(badOrder.status, 400);
+  assert.equal((await badOrder.json()).error, "invalid_query");
+});
+
 test("POST /api/events validates shapes, caps the body, and stamps the writer", async () => {
   const { auth, env, worker, service } = await setup();
 
@@ -187,6 +216,9 @@ test("POST /api/events validates shapes, caps the body, and stamps the writer", 
   await expect400({ expect_head_seq: 0, rows: [ev({ id: "" })] }, "empty id");
   await expect400({ expect_head_seq: 0, rows: [ev({ type: "" })] }, "empty type");
   await expect400({ expect_head_seq: 0, rows: [ev({ value: 42 })] }, "non-string value");
+  await expect400({ expect_head_seq: 0, rows: [ev({ recorded_at: "2026-01-01" })] }, "date-only recorded_at");
+  await expect400({ expect_head_seq: 0, rows: [ev({ recorded_at: "2026-01-01T00:00:00+02:00" })] }, "non-UTC recorded_at");
+  await expect400({ expect_head_seq: 0, rows: [ev({ recorded_at: 42 })] }, "non-string recorded_at");
   await expect400(
     { expect_head_seq: 0, rows: [ev()], roles: [{ id: "acme_role", status: "found" }] },
     "role missing company/role",

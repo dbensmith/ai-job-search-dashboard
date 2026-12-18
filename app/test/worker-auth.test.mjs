@@ -152,6 +152,26 @@ test("0001_initial.sql creates the expected tables, indexes and seed rows", asyn
   assert.equal((await db.prepare("SELECT ok FROM batch_guard WHERE id = 1").first()).ok, 1);
 });
 
+test("0002_recorded_at.sql adds recorded_at to an existing events table and can be re-applied", async () => {
+  const db = new FakeD1();
+  db.exec(`CREATE TABLE events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, date TEXT NOT NULL, id TEXT NOT NULL, type TEXT NOT NULL,
+    company TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '', field TEXT NOT NULL DEFAULT '',
+    value TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', artifact TEXT NOT NULL DEFAULT '',
+    "commit" TEXT NOT NULL DEFAULT '', writer TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL
+  );`);
+  db.exec(`INSERT INTO events (date, id, type, created_at) VALUES ('2026-01-05', 'acme_sa', 'found', '2026-01-05T10:00:00Z');`);
+  const MIGRATION_2 = readFileSync(new URL("../migrations/0002_recorded_at.sql", import.meta.url), "utf8");
+  db.exec(MIGRATION_2);
+  db.exec(MIGRATION_2); // every migration file is re-applied on every deploy
+  const rows = (await db.prepare("SELECT seq, date, id, recorded_at FROM events").all()).results;
+  assert.deepEqual(rows.map((r) => [r.seq, r.id, r.recorded_at]), [[1, "acme_sa", ""]], "existing rows stay legacy");
+  db.exec(`INSERT INTO events (date, id, type, created_at, recorded_at) VALUES ('2026-02-01', 'acme_sa', 'validated', '2026-02-01T10:00:00Z', '2026-02-01T10:00:00Z');`);
+  const next = await db.prepare("SELECT seq, recorded_at FROM events ORDER BY seq DESC LIMIT 1").first();
+  assert.equal(next.seq, 2, "AUTOINCREMENT continues after the rebuild");
+  assert.equal(next.recorded_at, "2026-02-01T10:00:00Z");
+});
+
 test("batch_guard rejects a bad write and batch() rolls the whole batch back", async () => {
   const db = migrate();
   await assert.rejects(

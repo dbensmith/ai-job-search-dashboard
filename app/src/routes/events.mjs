@@ -10,7 +10,8 @@ const MAX_BODY_BYTES = 2097152; // 2 MiB
 const MAX_ROWS = 500;
 const ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,127}$/;
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
-const EVENT_COLUMNS = ["seq", "date", "id", "type", "company", "role", "field", "value", "note", "artifact", '"commit"', "writer", "created_at"];
+const RECORDED_AT_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
+const EVENT_COLUMNS = ["seq", "date", "id", "type", "company", "role", "field", "value", "note", "artifact", '"commit"', "writer", "created_at", "recorded_at"];
 const OPTIONAL_FIELDS = ["company", "role", "field", "value", "note", "artifact", "commit"];
 
 function isPlainObject(value) {
@@ -24,6 +25,10 @@ function isRealDate(value) {
   const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
   const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
   return day <= days[month - 1];
+}
+
+function isRecordedAt(value) {
+  return typeof value === "string" && RECORDED_AT_PATTERN.test(value) && !Number.isNaN(Date.parse(value));
 }
 
 function invalidEvent(message) {
@@ -50,6 +55,16 @@ export function validateEventRow(row) {
     } else {
       normalized[field] = value;
     }
+  }
+  // recorded_at is optional: the server stamps it when absent. A client that
+  // sends one (an import replaying an archive) must send the UTC format.
+  const recorded = row.recorded_at;
+  if (recorded === undefined || recorded === null || recorded === "") {
+    normalized.recorded_at = "";
+  } else if (!isRecordedAt(recorded)) {
+    throw invalidEvent("Event row recorded_at must be an ISO 8601 UTC timestamp (YYYY-MM-DDTHH:MM:SSZ).");
+  } else {
+    normalized.recorded_at = recorded;
   }
   return normalized;
 }
@@ -97,6 +112,20 @@ function parseLimit(url) {
   return limit;
 }
 
+/** The event ordering: occurred date by default, or the recorded (append) order. */
+function parseOrder(url) {
+  const raw = url.searchParams.get("order");
+  if (raw === null || raw === "" || raw === "occurred") return "occurred";
+  if (raw === "recorded") return "recorded";
+  throw new HttpError(400, "invalid_query", "order must be occurred or recorded.");
+}
+
+const ORDER_BY = {
+  occurred: "date ASC, seq ASC",
+  // A legacy row has no recorded_at; it sorts by its occurred date.
+  recorded: "COALESCE(NULLIF(recorded_at, ''), date) ASC, seq ASC",
+};
+
 async function headSeq(env) {
   const row = await env.DB.prepare("SELECT COALESCE(MAX(seq), 0) AS head_seq FROM events").first();
   return row ? Number(row.head_seq) : 0;
@@ -106,6 +135,7 @@ async function handleList(request, env, method) {
   const url = new URL(request.url);
   const sinceSeq = parseSinceSeq(url);
   const limit = parseLimit(url);
+  const order = parseOrder(url);
   const head = await headSeq(env);
 
   const clauses = [];
@@ -120,7 +150,7 @@ async function handleList(request, env, method) {
   const where = clauses.length ? ` WHERE ${clauses.join(" AND ")}` : "";
   const limitPlaceholder = `?${params.length + 1}`;
   const { results } = await env.DB.prepare(
-    `SELECT ${EVENT_COLUMNS.join(", ")} FROM events${where} ORDER BY date ASC, seq ASC LIMIT ${limitPlaceholder}`,
+    `SELECT ${EVENT_COLUMNS.join(", ")} FROM events${where} ORDER BY ${ORDER_BY[order]} LIMIT ${limitPlaceholder}`,
   )
     .bind(...params, limit + 1)
     .all();
@@ -158,7 +188,10 @@ async function handlePost(request, env, auth) {
 
   const writer =
     (auth && auth.principal && (auth.principal.commonName || auth.principal.email)) || "";
-  const nowIso = new Date().toISOString();
+  const now = new Date();
+  const nowIso = now.toISOString();
+  // The recorded stamp has second precision, in UTC, matching the Python tools.
+  const recordedNow = nowIso.replace(/\.\d{3}Z$/, "Z");
   const statements = [
     env.DB.prepare(
       "UPDATE batch_guard SET ok = CASE WHEN (SELECT COALESCE(MAX(seq), 0) FROM events) = ?1 THEN 1 ELSE 0 END WHERE id = 1",
@@ -167,11 +200,11 @@ async function handlePost(request, env, auth) {
   for (const row of rows) {
     statements.push(
       env.DB.prepare(
-        `INSERT INTO events (date, id, type, company, role, field, value, note, artifact, "commit", writer, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)`,
+        `INSERT INTO events (date, id, type, company, role, field, value, note, artifact, "commit", writer, created_at, recorded_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)`,
       ).bind(
         row.date, row.id, row.type, row.company, row.role, row.field, row.value, row.note,
-        row.artifact, row.commit, writer, nowIso,
+        row.artifact, row.commit, writer, nowIso, row.recorded_at || recordedNow,
       ),
     );
   }

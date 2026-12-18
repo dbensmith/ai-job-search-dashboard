@@ -856,7 +856,7 @@ test("role view renders badges, linked posting, research, events, and pack links
   const html = renderRoleHtml(role, {
     job,
     research: { summary: "Growing team <script>alert(1)</script>" },
-    events: [{ seq: 1, date: "2026-01-01", type: "found", field: "", value: "", note: "hi", artifact: "", commit: "", writer: "w" }],
+    events: [{ seq: 1, date: "2026-01-01", recorded_at: "2026-02-01T10:00:00Z", type: "found", field: "", value: "", note: "hi", artifact: "", commit: "", writer: "w" }],
     files: [{ r2_key: "roles/acme_security-engineer/cv.pdf", doc: "cv.pdf", owner_id: "acme_security-engineer" }],
   });
   for (const badge of ["applied", "82", "remote", "canada", "2026-01-02"]) {
@@ -870,6 +870,7 @@ test("role view renders badges, linked posting, research, events, and pack links
   assert.ok(!html.includes("<script>alert(1)</script>"));
   assert.ok(html.includes("<strong>strong</strong>"));
   assert.ok(html.includes("href=\"#/packs/acme_security-engineer\""));
+  assert.ok(html.includes("2026-02-01T10:00:00Z"), "the recorded time is shown beside the occurred date");
   assert.equal(companySlug("Acme Cloud, Inc."), "acme-cloud-inc");
   assert.ok(renderRoleEventsHtml([]).includes("No events"));
 });
@@ -987,7 +988,7 @@ test("packs poller reloads changed artifacts and stops on unmount", async () => 
 
 test("events view escapes fields, links roles, and highlights retracted rows", () => {
   const events = [
-    { seq: 1, date: "2026-01-01", id: "acme_engineer", type: "found", field: "", value: "", note: "first", artifact: "", commit: "", writer: "w" },
+    { seq: 1, date: "2026-01-01", recorded_at: "2026-01-02T09:00:00Z", id: "acme_engineer", type: "found", field: "", value: "", note: "first", artifact: "", commit: "", writer: "w" },
     { seq: 2, date: "2026-01-02", id: "acme_engineer", type: "set", field: "notes", value: "<script>alert(1)</script>", note: "<img src=x onerror=alert(1)>", artifact: "", commit: "", writer: "w" },
     { seq: 3, date: "2026-01-03", id: "acme_engineer", type: "retract", field: "", value: "2", note: "mistake", artifact: "", commit: "", writer: "w" },
   ];
@@ -995,11 +996,14 @@ test("events view escapes fields, links roles, and highlights retracted rows", (
   assert.ok(retracted.has(2));
   const html = renderEventsHtml(events, { hasMore: true, roleIds: ["acme_engineer"] });
   assert.ok(html.includes("href=\"#/role/acme_engineer\""));
+  assert.ok(html.includes("2026-01-02T09:00:00Z"));
   assert.ok(!html.includes("<script>alert(1)</script>"));
   assert.ok(!html.includes("<img src=x"));
   assert.ok(html.includes("retracted"));
   assert.ok(html.includes('id="events-more"'));
   assert.ok(html.includes("Load older"));
+  const recordedHtml = renderEventsHtml(events, { order: "recorded" });
+  assert.ok(recordedHtml.includes('<option value="recorded" selected>Recorded time</option>'));
   assert.equal(nextEventsCursor(events), 3);
   assert.equal(filterEvents(events, { type: "set" }).length, 1);
   assert.equal(filterEvents(events, { id: "acme_engineer" }).length, 3);
