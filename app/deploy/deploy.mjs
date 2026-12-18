@@ -526,16 +526,38 @@ export async function fetchWithTransientRetry(fetchFn = fetch, url, init = {}, {
 export const retryTransientFetch = fetchWithTransientRetry;
 export const withTransientRetry = fetchWithTransientRetry;
 
+/** The migrations ledger: one row per migration file already applied to a database. */
+export const MIGRATIONS_LEDGER = "schema_migrations";
+
+/** Flatten `wrangler d1 execute --json` output into its result rows ([] when unparseable). */
+export function parseD1Rows(text) {
+  const raw = String(text ?? "");
+  const start = raw.indexOf("[");
+  const end = raw.lastIndexOf("]");
+  if (start === -1 || end <= start) return [];
+  try {
+    const parsed = JSON.parse(raw.slice(start, end + 1));
+    if (!Array.isArray(parsed)) return [];
+    return parsed.flatMap((entry) => (entry && Array.isArray(entry.results) ? entry.results : []));
+  } catch {
+    return [];
+  }
+}
+
 /**
- * Idempotently apply every `*.sql` file in `migrationsDir` (sorted
- * lexicographically, no-op when there are none or the directory is missing)
- * to the remote D1 database for `envName`. Reuses `context` when called from
- * `run()` so the zone/account are not looked up twice; otherwise resolves
- * them via checkEnv + findZone. All wrangler output is captured and logged
- * only after redaction through the context, so no hostname, account id or
- * email can leak.
+ * Apply the pending `*.sql` files in `migrationsDir` (sorted lexicographically)
+ * to the remote D1 database for `envName`, tracking them in the
+ * `schema_migrations` ledger so each file runs once per database. 0001 re-runs
+ * every time on purpose: it is all IF NOT EXISTS, and that is what bootstraps
+ * databases created before the ledger existed. `0001_initial.sql` is frozen:
+ * never add a column reference to it, since an existing database does not have
+ * the column yet when it re-runs. A database with no migrations is a no-op.
+ * Reuses `context` when called from `run()` so the zone/account are not looked
+ * up twice; otherwise resolves them via checkEnv + findZone. All wrangler
+ * output is captured and logged only after redaction through the context, so
+ * no hostname, account id or email can leak.
  */
-export async function migrateD1({ env, envName = "prd", exec = defaultExec, fetchFn = fetch, log = console.log, migrationsDir = join(APP, "migrations"), listDir = readdirSync, context } = {}) {
+export async function migrateD1({ env, envName = "prd", exec = defaultExec, fetchFn = fetch, log = console.log, migrationsDir = join(APP, "migrations"), listDir = readdirSync, context, now = () => new Date().toISOString() } = {}) {
   const effectiveEnv = env || process.env;
   let c = context;
   if (!c) {
@@ -568,12 +590,28 @@ export async function migrateD1({ env, envName = "prd", exec = defaultExec, fetc
     log(redact(`ok: no D1 migrations to apply for ${envName}`, c));
     return { envName, files: [], applied: [] };
   }
+  const dbName = `job-search-data-${envName}`;
+  const wranglerOpts = { cwd: APP, env: { ...effectiveEnv, CLOUDFLARE_ACCOUNT_ID: c.account, WRANGLER_SEND_METRICS: "false" }, capture: true, captureStderr: true };
+  const sql = (statement) =>
+    execText(exec, "npx", ["wrangler", "d1", "execute", dbName, "--remote", "--yes", "--command", statement], wranglerOpts, c);
+  const sqlJson = (statement) =>
+    parseD1Rows(execText(exec, "npx", ["wrangler", "d1", "execute", dbName, "--remote", "--yes", "--json", "--command", statement], wranglerOpts, c));
+  // The ledger is created before any file runs, so a database from before it existed bootstraps here.
+  sql(`CREATE TABLE IF NOT EXISTS ${MIGRATIONS_LEDGER} (name TEXT PRIMARY KEY, applied_at TEXT NOT NULL)`);
+  const applied = new Set(sqlJson(`SELECT name FROM ${MIGRATIONS_LEDGER}`).map((row) => String(row?.name ?? "")));
+  const ran = [];
   for (const file of files) {
-    execLogged(exec, log, "npx", ["wrangler", "d1", "execute", `job-search-data-${envName}`, "--remote", "--yes", "--file", `migrations/${file}`],
-      { cwd: APP, env: { ...effectiveEnv, CLOUDFLARE_ACCOUNT_ID: c.account, WRANGLER_SEND_METRICS: "false" }, capture: true, captureStderr: true }, c);
-    log(redact(`ok: D1 migration ${file} applied to job-search-data-${envName}`, c));
+    if (file !== "0001_initial.sql" && applied.has(file)) {
+      log(redact(`ok: D1 migration ${file} already applied to ${dbName}`, c));
+      continue;
+    }
+    execLogged(exec, log, "npx", ["wrangler", "d1", "execute", dbName, "--remote", "--yes", "--file", `migrations/${file}`], wranglerOpts, c);
+    const stamp = String(now()).replace(/'/g, "''");
+    sql(`INSERT OR REPLACE INTO ${MIGRATIONS_LEDGER} (name, applied_at) VALUES ('${file.replace(/'/g, "''")}', '${stamp}')`);
+    ran.push(file);
+    log(redact(`ok: D1 migration ${file} applied to ${dbName}`, c));
   }
-  return { envName, files, applied: files };
+  return { envName, files, applied: ran };
 }
 
 /**

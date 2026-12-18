@@ -1,15 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { createWorker } from "../src/worker.mjs";
 import { createAccessVerifier } from "../src/auth.mjs";
-import { FakeD1, FakeR2, createTestAuth } from "./helpers/fakes.mjs";
+import { applyMigrations, FakeD1, FakeR2, createTestAuth } from "./helpers/fakes.mjs";
 
-const MIGRATION = readFileSync(new URL("../migrations/0001_initial.sql", import.meta.url), "utf8");
 const BASE = "https://dashboard.example.com";
 
 function migrate() {
-  return new FakeD1().exec(MIGRATION);
+  return applyMigrations();
 }
 
 async function setup() {

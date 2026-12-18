@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createWorker } from "../src/worker.mjs";
 import { createAccessVerifier } from "../src/auth.mjs";
-import { FakeD1, FakeR2, createTestAuth } from "./helpers/fakes.mjs";
+import { FakeD1, FakeR2, createTestAuth, applyMigrations } from "./helpers/fakes.mjs";
 
 import { escapeHtml, safeHttpUrl, renderSafeMarkdown } from "../web/lib/sanitize.mjs";
 import { createPoller } from "../web/lib/poller.mjs";
@@ -1095,8 +1095,6 @@ test("wireOverview is a safe no-op without a DOM container", () => {
 
 // --- worker end-to-end -------------------------------------------------------
 
-const MIGRATION = readFileSync(new URL("../migrations/0001_initial.sql", import.meta.url), "utf8");
-
 async function workerSetup() {
   const auth = await createTestAuth();
   const assetFiles = {
@@ -1109,7 +1107,7 @@ async function workerSetup() {
     CF_ACCESS_TEAM_DOMAIN: auth.teamDomain,
     CF_ACCESS_AUD: auth.aud,
     CF_ACCESS_SERVICE_TOKEN_CLIENT_ID: auth.serviceClientId,
-    DB: new FakeD1().exec(MIGRATION),
+    DB: applyMigrations(),
     FILES: new FakeR2(),
     ASSETS: {
       fetch: async (request) => {

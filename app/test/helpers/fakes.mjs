@@ -2,6 +2,9 @@
 // Nothing here contains a key: the RS256 keypairs are generated at test time.
 
 import { DatabaseSync } from "node:sqlite";
+import { readFileSync, readdirSync } from "node:fs";
+
+const MIGRATIONS_URL = new URL("../../migrations/", import.meta.url);
 
 const encoder = new TextEncoder();
 
@@ -94,6 +97,13 @@ export class FakeD1 {
   close() {
     this.db.close();
   }
+}
+
+/** Apply every migrations/*.sql in sorted order, as one deploy does on a fresh database. */
+export function applyMigrations(db = new FakeD1()) {
+  const files = readdirSync(MIGRATIONS_URL).filter((name) => name.endsWith(".sql")).sort();
+  for (const file of files) db.exec(readFileSync(new URL(file, MIGRATIONS_URL), "utf8"));
+  return db;
 }
 
 async function toBytes(value) {

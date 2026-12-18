@@ -18,8 +18,6 @@ CREATE TABLE IF NOT EXISTS batch_guard (
 INSERT OR IGNORE INTO batch_guard (id, ok) VALUES (1, 1);
 
 -- Append-only event log. seq is the global order; id groups an event's fields.
--- date is when it happened (occurred); recorded_at is when the row was written
--- (recorded, ISO 8601 UTC; empty on rows written before the column existed).
 CREATE TABLE IF NOT EXISTS events (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
   date TEXT NOT NULL,
@@ -33,12 +31,10 @@ CREATE TABLE IF NOT EXISTS events (
   artifact TEXT NOT NULL DEFAULT '',
   "commit" TEXT NOT NULL DEFAULT '',
   writer TEXT NOT NULL DEFAULT '',
-  created_at TEXT NOT NULL,
-  recorded_at TEXT NOT NULL DEFAULT ''
+  created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_events_date_seq ON events(date, seq);
 CREATE INDEX IF NOT EXISTS idx_events_id_date_seq ON events(id, date, seq);
-CREATE INDEX IF NOT EXISTS idx_events_recorded_seq ON events(recorded_at, seq);
 
 -- One row per job posting. entry_json is the full record; the columns are the
 -- fields the dashboard filters and sorts on, kept in sync by the writer.
