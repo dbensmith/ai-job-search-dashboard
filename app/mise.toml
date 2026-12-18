@@ -112,6 +112,10 @@ run = "node deploy/with-settings.mjs node deploy/deploy.mjs --preflight-token --
 description = "Both preflight steps, as CI runs them (one process, so 1Password settings resolve once)"
 run = "node deploy/with-settings.mjs node deploy/deploy.mjs --preflight"
 
+[tasks.preflight-stg]
+description = "Both preflight steps for stg, as CI runs them (one process, so 1Password settings resolve once)"
+run = "node deploy/with-settings.mjs node deploy/deploy.mjs --preflight --env stg"
+
 [tasks.plan]
 description = "Dry-run plan against current Cloudflare state. Read-only: creates nothing, not even the state bucket. Needs app/web (the Worker serves it)"
 depends = ["install"]

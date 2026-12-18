@@ -969,10 +969,13 @@ test("mise.toml: setup/apply run the Node entrypoints directly on every OS", () 
   assert.doesNotMatch(miseToml, /bash scripts\/apply/);
 });
 
-test("mise.toml: preflight is one --preflight process; the separate CI steps stay", () => {
-  const preflightTask = miseToml.slice(miseToml.indexOf("[tasks.preflight]"), miseToml.indexOf("[tasks.plan]"));
+test("mise.toml: preflight is one --preflight process; the separate steps stay", () => {
+  const preflightTask = miseToml.slice(miseToml.indexOf("[tasks.preflight]"), miseToml.indexOf("[tasks.preflight-stg]"));
   assert.match(preflightTask, /run = "node deploy\/with-settings\.mjs node deploy\/deploy\.mjs --preflight"/);
   assert.doesNotMatch(preflightTask, /depends = \["preflight-names", "preflight-token"\]/);
+  const preflightStgTask = miseToml.slice(miseToml.indexOf("[tasks.preflight-stg]"), miseToml.indexOf("[tasks.plan]"));
+  assert.match(preflightStgTask, /run = "node deploy\/with-settings\.mjs node deploy\/deploy\.mjs --preflight --env stg"/);
+  assert.doesNotMatch(preflightStgTask, /depends = \["preflight-names-stg", "preflight-token-stg"\]/);
   assert.match(miseToml, /\[tasks\.preflight-names\][\s\S]*?--preflight-names/);
   assert.match(miseToml, /\[tasks\.preflight-token\][\s\S]*?--preflight-token/);
 });
@@ -1260,18 +1263,20 @@ test("workflows: env/spikes inputs, stg guard, hostname-stg masking, spikes and 
   assert.match(actionYml, /env:\s*\n\s*description: "Target environment: prd or stg\."/);
   assert.match(actionYml, /hostname-stg:/);
   assert.ok(actionYml.includes('[ "$SPIKES" = "true" ] && [ "$DEPLOY_ENV" != "stg" ]'), "spikes on non-stg fails fast");
-  assert.ok(actionYml.indexOf("Validate env and spikes inputs") < actionYml.indexOf("Preflight: settings"), "validation runs before any Cloudflare step");
+  assert.ok(actionYml.indexOf("Validate env and spikes inputs") < actionYml.indexOf("Preflight: settings and Cloudflare token"), "validation runs before any Cloudflare step");
+  assert.ok(!actionYml.includes("Preflight: Cloudflare token"), "the two preflight steps are combined into one");
   assert.ok(actionYml.includes("HOSTNAME_STG_: ${{ inputs.hostname-stg }}") && actionYml.includes('"$HOSTNAME_STG_"'), "stg hostname is masked");
-  assert.ok((actionYml.match(/CLOUDFLARE_HOSTNAME_STG: \$\{\{ inputs\.hostname-stg \}\}/g) || []).length >= 4, "hostname-stg threaded into preflight, plan/apply and spikes steps");
+  assert.equal((actionYml.match(/CLOUDFLARE_HOSTNAME_STG: \$\{\{ inputs\.hostname-stg \}\}/g) || []).length, 3, "hostname-stg threaded into preflight, plan/apply and spikes steps");
 
   const maskStep = actionYml.slice(actionYml.indexOf("Keep the hostname, emails and vault name out of the log"), actionYml.indexOf("Read pinned mise version"));
   assert.ok(actionYml.includes("d1-export-token-prd:") && actionYml.includes("d1-export-token-stg:"), "both D1 export token inputs are declared");
   assert.ok(maskStep.includes("D1_EXPORT_PRD_: ${{ inputs.d1-export-token-prd }}"), "prd export token reaches the mask step");
   assert.ok(maskStep.includes("D1_EXPORT_STG_: ${{ inputs.d1-export-token-stg }}"), "stg export token reaches the mask step");
   assert.ok(maskStep.includes('"$D1_EXPORT_PRD_"') && maskStep.includes('"$D1_EXPORT_STG_"'), "both export tokens are masked");
-  assert.equal((actionYml.match(/CLOUDFLARE_D1_EXPORT_TOKEN_PRD: \$\{\{ inputs\.d1-export-token-prd \}\}/g) || []).length, 4, "prd export token threaded into all 4 Cloudflare steps");
-  assert.equal((actionYml.match(/CLOUDFLARE_D1_EXPORT_TOKEN_STG: \$\{\{ inputs\.d1-export-token-stg \}\}/g) || []).length, 4, "stg export token threaded into all 4 Cloudflare steps");
-  assert.ok(actionYml.includes("mise run preflight-names-stg") && actionYml.includes("mise run preflight-token-stg"));
+  assert.equal((actionYml.match(/CLOUDFLARE_D1_EXPORT_TOKEN_PRD: \$\{\{ inputs\.d1-export-token-prd \}\}/g) || []).length, 3, "prd export token threaded into all 3 Cloudflare steps");
+  assert.equal((actionYml.match(/CLOUDFLARE_D1_EXPORT_TOKEN_STG: \$\{\{ inputs\.d1-export-token-stg \}\}/g) || []).length, 3, "stg export token threaded into all 3 Cloudflare steps");
+  assert.ok(actionYml.includes("mise run preflight-stg") && actionYml.includes("mise run preflight;"), "combined preflight runs preflight-stg / preflight");
+  assert.ok(!actionYml.includes("mise run preflight-names") && !actionYml.includes("mise run preflight-token"), "separate preflight tasks are not invoked by the action");
   assert.ok(actionYml.includes("mise run plan-stg") && actionYml.includes("mise run plan-save-stg") && actionYml.includes("mise run apply-stg --confirm-apply"));
   assert.ok(actionYml.includes("mise run plan\n") || actionYml.includes("mise run plan;"), "prd plan routing stays");
   const spikesStep = actionYml.slice(actionYml.indexOf("- name: Run stg spikes (S1/S2/S4)"));
@@ -1280,9 +1285,76 @@ test("workflows: env/spikes inputs, stg guard, hostname-stg masking, spikes and 
 
   assert.match(miseToml, /\[tasks\.preflight-names-stg\][\s\S]*?--preflight-names --env stg/);
   assert.match(miseToml, /\[tasks\.preflight-token-stg\][\s\S]*?--preflight-token --env stg/);
+  assert.match(miseToml, /\[tasks\.preflight-stg\][\s\S]*?--preflight --env stg/);
   assert.match(miseToml, /\[tasks\.migrate\][\s\S]*?--migrate"/);
   assert.match(miseToml, /\[tasks\.migrate-stg\][\s\S]*?--migrate --env stg/);
   assert.match(miseToml, /\[tasks\.spikes-stg\][\s\S]*?--spikes --env stg/);
+});
+
+test("workflows: narrowed triggers, draft/push gating, no site build, caches and SHA pinning", () => {
+  const wf = readFileSync(new URL("../../.github/workflows/deploy-dashboard.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  const actionYml = readFileSync(new URL("../../.github/actions/dashboard/action.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  const expectedPaths = ['"app/**"', '".mise-version"', '".github/workflows/deploy-dashboard.yml"', '".github/actions/dashboard/**"'];
+  const bannedPaths = ["tools/build_report.py", "tools/html_report.py", "tools/report_data.py", "tracker/**", "job_search_tracker.csv", "documents/applications/**/outcome.md", '"mise.toml"'];
+  const pullRequestBlock = wf.slice(wf.indexOf("\n  pull_request:\n"), wf.indexOf("\n  push:\n"));
+  const pushBlock = wf.slice(wf.indexOf("\n  push:\n"), wf.indexOf("\n  workflow_dispatch:\n"));
+  for (const [name, block] of [["pull_request", pullRequestBlock], ["push", pushBlock]]) {
+    assert.ok(block.length > 0, `${name} trigger block found`);
+    const pathEntries = block.match(/^\s+- "/gm) || [];
+    assert.equal(pathEntries.length, 4, `${name} paths contain only the 4 narrowed entries`);
+    for (const expected of expectedPaths) assert.ok(block.includes(`- ${expected}`), `${name} paths include ${expected}`);
+    for (const banned of bannedPaths) assert.ok(!block.includes(banned), `${name} paths exclude ${banned}`);
+  }
+  assert.ok(pullRequestBlock.includes("types: [opened, synchronize, reopened, ready_for_review]"), "non-draft PR types only");
+  assert.ok(pushBlock.includes("branches: [master]"), "push stays on master");
+
+  const dashboardIf = wf.slice(wf.indexOf("jobs:"), wf.indexOf("runs-on:"));
+  assert.ok(dashboardIf.includes("github.event.pull_request.draft != true"), "draft PRs are skipped");
+  assert.ok(dashboardIf.includes("(github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))"), "manual runs gated to default branch");
+  assert.ok(dashboardIf.includes("(github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && vars.DEPLOY_AUTO_APPLY == 'true')"), "push gated to default branch and DEPLOY_AUTO_APPLY");
+
+  assert.ok(!actionYml.includes("Build the site"), "no Build the site step");
+  assert.ok(!actionYml.includes("tools/build_report.py"), "no tools/build_report.py invocation");
+  assert.ok(actionYml.includes("data-dir:"), "deprecated data-dir input kept for caller compatibility");
+  assert.ok(actionYml.includes("REPO_PRIVATE"), "REPO_PRIVATE guard kept");
+  assert.ok(actionYml.includes('[ -n "$DATA_DIR" ] && [ "$REPO_PRIVATE" != "true" ]'), "non-private data-dir refused");
+  assert.ok(actionYml.includes("data-dir is set but this repository is not private; refusing to read real records here"), "non-private refusal message kept");
+
+  const cachePrepare = actionYml.indexOf("Prepare OpenTofu plugin cache");
+  assert.ok(cachePrepare >= 0, "tofu plugin cache prepare step present");
+  assert.ok(actionYml.includes("${{ runner.temp }}/tofu-plugin-cache"), "tofu plugin cache dir present");
+  assert.ok(actionYml.includes('mkdir -p "$TOFU_PLUGIN_CACHE_DIR"'), "tofu plugin cache dir created");
+  assert.ok(actionYml.includes('TF_PLUGIN_CACHE_DIR=$TOFU_PLUGIN_CACHE_DIR'), "TF_PLUGIN_CACHE_DIR written");
+  assert.ok(actionYml.includes('>> "$GITHUB_ENV"'), "TF_PLUGIN_CACHE_DIR written to GITHUB_ENV");
+  assert.ok(cachePrepare < actionYml.indexOf("Check (tofu fmt, tofu validate, unit tests)"), "cache prepared before Check");
+  assert.ok(cachePrepare < actionYml.indexOf("Plan or apply"), "cache prepared before Plan or apply");
+  assert.ok(actionYml.includes("jdx/mise-action@90f833d396d0cc3674b631d2d225e306476c303a # v5.2.10"), "mise-action pinned");
+  assert.ok(cachePrepare > actionYml.indexOf("jdx/mise-action@"), "cache prepared after mise-action");
+
+  const cacheUses = actionYml.match(/actions\/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6\.1\.0/g) || [];
+  assert.equal(cacheUses.length, 2, "both cache steps use pinned actions/cache v6.1.0");
+  assert.ok(actionYml.includes("path: ${{ runner.temp }}/tofu-plugin-cache"), "tofu cache path");
+  assert.ok(actionYml.includes("key: ${{ runner.os }}-tofu-plugins-${{ hashFiles('app/infra/**/.terraform.lock.hcl') }}"), "tofu cache keyed on lockfiles");
+  assert.ok(actionYml.includes("path: ~/.npm"), "npm cache path");
+  assert.ok(actionYml.includes("key: ${{ runner.os }}-npm-${{ hashFiles('app/package-lock.json') }}"), "npm cache keyed on package-lock");
+  const npmCacheStep = actionYml.slice(actionYml.indexOf("- name: Cache npm"), actionYml.indexOf("- name: Check (tofu"));
+  assert.ok(npmCacheStep.includes("if: inputs.cloud == 'true'"), "npm cache gated to cloud runs");
+
+  for (const [name, text] of [["deploy-dashboard.yml", wf], ["action.yml", actionYml]]) {
+    for (const match of text.matchAll(/uses:\s*(\S+)(?:\s+#\s*(v\S+))?/g)) {
+      const [whole, target, version] = match;
+      if (target.startsWith("./")) continue;
+      assert.match(target, /@([0-9a-f]{40})$/, `${name}: ${target} is 40-char SHA pinned`);
+      assert.ok(version, `${name}: ${target} carries a # v... comment (${whole})`);
+    }
+  }
+  for (const line of wf.split("\n")) {
+    if (!line.includes("uses: actions/checkout@")) continue;
+    assert.ok(line.includes("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7"), "pinned checkout");
+  }
+  assert.ok(wf.includes("persist-credentials: false"), "all checkout steps drop credentials");
+  const checkoutBlocks = wf.split("uses: actions/checkout@").slice(1);
+  for (const block of checkoutBlocks) assert.ok(block.split("\n").slice(0, 4).join("\n").includes("persist-credentials: false"), "checkout block sets persist-credentials: false");
 });
 
 test("bootstrap workflow: manual dispatch only, read-only, 1Password setup then preflight", () => {
