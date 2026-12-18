@@ -105,10 +105,6 @@ def today() -> str:
     return date.today().isoformat()
 
 
-def utc_today() -> str:
-    return datetime.now(timezone.utc).date().isoformat()
-
-
 def utcnow() -> str:
     """The recorded-at stamp for a new row: ISO 8601 UTC with second precision."""
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -250,8 +246,8 @@ def append_order_errors(rows: list) -> list:
                             f"{last} (recorded order must not go backwards)")
             else:
                 last = stamp
-        if is_date(on) and on > utc_today():
-            errs.append(f"{where}: {rid}: occurred date {on} is in the future (today is {utc_today()})")
+        if is_date(on) and on > today():
+            errs.append(f"{where}: {rid}: occurred date {on} is in the future (today is {today()})")
     return errs
 
 
