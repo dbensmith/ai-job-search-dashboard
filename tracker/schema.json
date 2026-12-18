@@ -67,7 +67,8 @@
     "value",
     "note",
     "artifact",
-    "commit"
+    "commit",
+    "recorded_at"
   ],
   "event_status": {
     "applied": "applied",
@@ -129,7 +130,7 @@
     "normal",
     "low"
   ],
-  "schema_version": 3,
+  "schema_version": 4,
   "seniority": [
     "senior",
     "staff",

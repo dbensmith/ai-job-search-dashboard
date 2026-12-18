@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 import tracker as t  # noqa: E402
@@ -64,9 +65,36 @@ class Rules(unittest.TestCase):
         self.assertTrue(any("before found" in e for e in self.errs([ev("2026-11-01", "x", "applied")])))
         self.assertTrue(any("duplicate found" in e for e in self.errs(found() + found())))
 
-    def test_dates_must_not_go_backwards(self):
-        rows = found() + [ev("2026-11-05", "acme_sa", "decided_to_apply"), ev("2026-11-04", "acme_sa", "drafted")]
-        self.assertTrue(any("earlier than" in e for e in self.errs(rows)))
+    def test_backdated_status_event_that_fits_is_replayed_in_occurred_order(self):
+        # Logged after `applied`, but it happened before `drafted`: replay puts it back.
+        rows = found() + [ev("2026-11-03", "acme_sa", "drafted"), ev("2026-11-04", "acme_sa", "applied"),
+                          ev("2026-11-02", "acme_sa", "decided_to_apply")]
+        self.assertEqual(self.errs(rows), [])
+        r = t.fold(rows)[0][0]
+        self.assertEqual([h["status"] for h in r["history"]], ["found", "considering", "drafted", "applied"])
+        self.assertEqual([e["date"] for e in r["events"]], sorted(e["date"] for e in r["events"]))
+
+    def test_backdated_status_event_that_breaks_the_timeline_is_rejected(self):
+        rows = found() + [ev("2026-11-03", "acme_sa", "drafted"), ev("2026-11-04", "acme_sa", "applied"),
+                          ev("2026-11-02", "acme_sa", "rejected")]
+        self.assertTrue(any("not allowed while" in e for e in self.errs(rows)), self.errs(rows))
+
+    def test_event_before_found_names_both_dates(self):
+        rows = found(date="2026-11-05") + [ev("2026-11-02", "acme_sa", "applied")]
+        errs = self.errs(rows)
+        self.assertTrue(any("before found (2026-11-05)" in e for e in errs), errs)
+
+    def test_future_occurred_date_is_rejected(self):
+        rows = found(date="2026-11-01") + [ev("2999-01-01", "acme_sa", "decided_to_apply")]
+        self.assertTrue(any("in the future" in e for e in self.errs(rows)), self.errs(rows))
+
+    def test_backdated_contact_event_keeps_occurred_order_in_notes(self):
+        rows = found() + [ev("2026-11-06", "acme_sa", "response_received", note="later"),
+                          ev("2026-11-02", "acme_sa", "response_received", note="back-dated")]
+        self.assertEqual(self.errs(rows), [])
+        r = t.fold(rows)[0][0]
+        notes = t.legacy_notes(r)
+        self.assertLess(notes.index("2026-11-02 response_received"), notes.index("2026-11-06 response_received"))
 
     def test_unknown_type_field_and_bad_comp(self):
         self.assertTrue(any("unknown event type" in e for e in self.errs([ev("2026-11-01", "x", "nonsense")])))
@@ -108,6 +136,63 @@ class Derived(unittest.TestCase):
             self.assertEqual(log.read_text(encoding="utf-8"), before)  # a refused write changes nothing
             self.assertIn("drafted", out.read_text(encoding="utf-8"))
             self.assertTrue(before.startswith(",".join(t.EVENT_COLUMNS)))
+
+
+class Recorded(unittest.TestCase):
+    def legacy_log(self):
+        return [ev("2026-11-01", "acme_sa", "found", company="Acme", role="Security Architect"),
+                ev("2026-11-01", "acme_sa", "set", field="url", value="https://example.com/j"),
+                ev("2026-11-01", "acme_sa", "validated")]
+
+    def test_legacy_header_is_read_and_the_new_header_is_written(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d, "events.csv")
+            buf = io.StringIO()
+            w = csv.DictWriter(buf, fieldnames=t.LEGACY_EVENT_COLUMNS, lineterminator="\n", extrasaction="ignore")
+            w.writeheader()
+            w.writerows(self.legacy_log())
+            log.write_text(buf.getvalue(), encoding="utf-8")
+            rows = t.read_events(log)
+            self.assertEqual([r["recorded_at"] for r in rows], ["", "", ""])
+            self.assertEqual(t.validate(rows), [])
+            t.write_events(rows, log)
+            self.assertTrue(log.read_text(encoding="utf-8").startswith(",".join(t.EVENT_COLUMNS)))
+
+    def test_legacy_log_with_interleaved_roles_keeps_validating(self):
+        # Legacy rows have no recorded time; their global date order may go backwards
+        # (one role found late for an earlier date) and must still validate.
+        rows = self.legacy_log() + [ev("2026-10-30", "beta_analyst", "found", company="Beta", role="Analyst"),
+                                    ev("2026-11-04", "acme_sa", "decided_to_apply")]
+        self.assertEqual(t.validate(rows), [])
+
+    def test_recorded_at_must_not_go_backwards(self):
+        rows = self.legacy_log() + [
+            ev("2026-11-02", "acme_sa", "decided_to_apply", recorded_at="2026-12-01T10:00:00Z"),
+            ev("2026-11-03", "acme_sa", "drafted", recorded_at="2026-12-01T09:00:00Z"),
+        ]
+        self.assertTrue(any("recorded order must not go backwards" in e for e in t.validate(rows)), t.validate(rows))
+
+    def test_append_stamps_recorded_at_and_never_goes_backwards(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d, "events.csv")
+            t.append_event(log, "acme_sa", "found", "2026-11-01", company="Acme", role="Security Architect")
+            first = t.read_events(log)[-1]["recorded_at"]
+            self.assertTrue(t.is_recorded_at(first))
+            with mock.patch.object(t, "utcnow", return_value="2000-01-01T00:00:00Z"):
+                t.append_event(log, "acme_sa", "set", "2026-11-02", field="url", value="https://example.com/j")
+            self.assertEqual(t.read_events(log)[-1]["recorded_at"], first)  # clamped, never backwards
+
+    def test_history_orders_by_occurred_or_recorded(self):
+        rows = [
+            ev("2026-11-01", "acme_sa", "found", company="Acme", role="Security Architect", recorded_at="2026-12-01T09:00:00Z"),
+            ev("2026-11-05", "acme_sa", "decided_to_apply", recorded_at="2026-12-01T10:00:00Z"),
+            ev("2026-11-02", "acme_sa", "validated", recorded_at="2026-12-01T11:00:00Z"),
+        ]
+        self.assertEqual([r["date"] for r in t.history_rows(rows)], ["2026-11-01", "2026-11-02", "2026-11-05"])
+        self.assertEqual([r["date"] for r in t.history_rows(rows, "recorded")], ["2026-11-01", "2026-11-05", "2026-11-02"])
+        text = t.history_text(rows, "acme_sa")
+        self.assertIn("by occurred", text)
+        self.assertIn("2026-12-01T11:00:00Z", text)
 
 
 if __name__ == "__main__":
