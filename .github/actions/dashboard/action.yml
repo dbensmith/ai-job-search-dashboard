@@ -1,14 +1,13 @@
-# The dashboard build and deploy, as one composite action. The public fork owns all of the logic (checks, the site build,
-# the Cloudflare preflight, plan and apply); a repository that holds real records calls it with a checkout of its own
-# data and passes its own settings. The records are read on the caller's runner only, so they never reach this
-# repository, its logs or its artifacts. Called from deploy-dashboard.yml, which every clone carries unchanged: sample data in
-# a public repository, the repository's own records in a private one. Design: app/docs/design/data-pipeline.md; setup: app/DEPLOY.md.
+# The dashboard build and deploy, as one composite action. The public fork owns all of the logic (checks, the
+# Cloudflare preflight, plan and apply); a repository that holds real records calls it and passes its own settings.
+# app/web + D1/R2 replaced the static site/ build. Called from deploy-dashboard.yml, which every clone carries unchanged.
+# Design: app/docs/design/data-pipeline.md; setup: app/DEPLOY.md.
 name: Dashboard
-description: Build the static dashboard from a data checkout, then plan or apply it to Cloudflare (OpenTofu, Access).
+description: Check, then plan or apply the Cloudflare Worker dashboard (app/web assets + D1/R2, OpenTofu, Access).
 
 inputs:
   data-dir:
-    description: "Directory holding the records (tracker/events.csv, documents/applications/; job_search_tracker.csv at the root is derived from the log). Empty builds the demo site from tracker/examples/events.csv. A non-empty value is refused unless the calling repository is private."
+    description: "Deprecated/ignored (kept for caller compatibility): app/web + D1/R2 replaced the static site/ build; a non-empty value is still refused unless the calling repository is private."
     default: ""
   mode:
     description: "dry-run (plan, read-only), plan (plan and save, creates the empty state bucket), apply (plan, then apply that plan)."
@@ -23,7 +22,7 @@ inputs:
     description: Optional stg dashboard hostname override (when op-vault is not set). Empty derives it from hostname.
     default: ""
   cloud:
-    description: "'true' to run the preflight and Cloudflare steps; anything else builds the site and stops."
+    description: "'true' to run the preflight and Cloudflare steps; anything else runs checks only and stops."
     default: "false"
   checks:
     description: "'true' to also run tofu fmt/validate and the node tests (this repo's own CI does; a data repo need not)."
@@ -81,7 +80,7 @@ runs:
           exit 1
         fi
 
-    - name: Locate the dashboard code and the data
+    - name: Locate the dashboard code
       id: where
       shell: bash
       env:
@@ -90,14 +89,7 @@ runs:
       run: |
         root=$(cd "${{ github.action_path }}/../../.." && pwd)
         echo "root=$root" >> "$GITHUB_OUTPUT"
-        if [ -n "$DATA_DIR" ]; then
-          # Real records may only be read where the run's log and artifacts are private.
-          if [ "$REPO_PRIVATE" != "true" ]; then
-            echo "::error::data-dir is set but this repository is not private; refusing to read real records here."
-            exit 1
-          fi
-          echo "data=$(cd "$DATA_DIR" && pwd)" >> "$GITHUB_OUTPUT"
-        fi
+        if [ -n "$DATA_DIR" ] && [ "$REPO_PRIVATE" != "true" ]; then echo "::error::data-dir is set but this repository is not private; refusing to read real records here."; exit 1; fi
 
     - name: Keep the hostname, emails and vault name out of the log
       if: inputs.cloud == 'true'
@@ -135,6 +127,29 @@ runs:
         cache: true
         persist_github_token: false
 
+    - name: Prepare OpenTofu plugin cache
+      if: inputs.checks == 'true' || inputs.cloud == 'true'
+      shell: bash
+      env:
+        TOFU_PLUGIN_CACHE_DIR: ${{ runner.temp }}/tofu-plugin-cache
+      run: |
+        mkdir -p "$TOFU_PLUGIN_CACHE_DIR"
+        echo "TF_PLUGIN_CACHE_DIR=$TOFU_PLUGIN_CACHE_DIR" >> "$GITHUB_ENV"
+
+    - name: Cache OpenTofu provider plugins
+      if: inputs.checks == 'true' || inputs.cloud == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/tofu-plugin-cache
+        key: ${{ runner.os }}-tofu-plugins-${{ hashFiles('app/infra/**/.terraform.lock.hcl') }}
+
+    - name: Cache npm
+      if: inputs.cloud == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.npm
+        key: ${{ runner.os }}-npm-${{ hashFiles('app/package-lock.json') }}
+
     - name: Check (tofu fmt, tofu validate, unit tests)
       if: inputs.checks == 'true'
       shell: bash
@@ -143,32 +158,15 @@ runs:
         MISE_TRUSTED_CONFIG_PATHS: ${{ steps.where.outputs.root }}/app
       run: mise run check
 
-    # The static site that Cloudflare serves. Without data-dir it is built from the sample events, so a fork needs no data.
-    - name: Build the site
-      shell: bash
-      working-directory: ${{ steps.where.outputs.root }}
-      env:
-        DATA: ${{ steps.where.outputs.data }}
-      run: |
-        if [ -n "$DATA" ] && [ ! -f "$DATA/tracker/events.csv" ] && [ ! -f "$DATA/job_search_tracker.csv" ]; then
-          echo "::notice::No records in this repository yet (tracker/events.csv); building the demo from the sample data."
-          DATA=""
-        fi
-        if [ -n "$DATA" ]; then
-          python3 tools/build_report.py --root "$DATA" --out site
-        else
-          python3 tools/build_report.py --events tracker/examples/events.csv --out site
-        fi
-
     - name: Note that deploys are not set up
       if: inputs.cloud != 'true'
       shell: bash
       run: |
-        echo "Checks and site build only: deploys are off (repository variable DASHBOARD_DEPLOY is not true), no deploy settings are configured, or this is a fork or Dependabot PR, so nothing was planned. To turn deploys on, see app/DEPLOY.md in the dashboard repository." >> "$GITHUB_STEP_SUMMARY"
+        echo "Checks only: deploys are off (repository variable DASHBOARD_DEPLOY is not true), no deploy settings are configured, or this is a fork or Dependabot PR, so nothing was planned. To turn deploys on, see app/DEPLOY.md in the dashboard repository." >> "$GITHUB_STEP_SUMMARY"
 
-    # Preflight 1: names the active settings source and lists every missing name and where to set it. In 1Password
-    # mode it runs inside `op run`, so it checks the values the vault actually returned (op masks them in the log).
-    - name: "Preflight: settings"
+    # Preflight: names the active settings source, lists every missing or invalid name and where to set it, then checks
+    # that the Cloudflare token works and has every permission (read-only). One process so 1Password settings resolve once.
+    - name: "Preflight: settings and Cloudflare token"
       if: inputs.cloud == 'true'
       shell: bash
       working-directory: ${{ steps.where.outputs.root }}/app
@@ -188,30 +186,7 @@ runs:
         COMMENT_FILE: /tmp/dashboard-report.md
         DEPLOY_ENV: ${{ inputs.env }}
       run: |
-        if [ "$DEPLOY_ENV" = "stg" ]; then mise run preflight-names-stg; else mise run preflight-names; fi
-
-    # Preflight 2: does the token work and have every permission? Names each one it lacks. Read-only.
-    - name: "Preflight: Cloudflare token"
-      if: inputs.cloud == 'true'
-      shell: bash
-      working-directory: ${{ steps.where.outputs.root }}/app
-      env:
-        MISE_TRUSTED_CONFIG_PATHS: ${{ steps.where.outputs.root }}/app
-        OP_VAULT_BOOTSTRAP: ${{ inputs.op-vault }}
-        OP_SERVICE_ACCOUNT_TOKEN: ${{ inputs.op-vault != '' && inputs.op-service-account-token || '' }}
-        CLOUDFLARE_API_TOKEN: ${{ inputs.cloudflare-api-token }}
-        TF_ENCRYPTION: ${{ inputs.tf-encryption }}
-        CLOUDFLARE_D1_EXPORT_TOKEN_PRD: ${{ inputs.d1-export-token-prd }}
-        CLOUDFLARE_D1_EXPORT_TOKEN_STG: ${{ inputs.d1-export-token-stg }}
-        CLOUDFLARE_HOSTNAME: ${{ inputs.hostname }}
-        CLOUDFLARE_HOSTNAME_STG: ${{ inputs.hostname-stg }}
-        CLOUDFLARE_ACCESS_ALLOWED_EMAILS: ${{ inputs.allowed-emails }}
-        CLOUDFLARE_ACCOUNT_ID: ${{ inputs.account-id }}
-        CLOUDFLARE_ACCESS_TEAM_NAME: ${{ inputs.access-team-name }}
-        COMMENT_FILE: /tmp/dashboard-report.md
-        DEPLOY_ENV: ${{ inputs.env }}
-      run: |
-        if [ "$DEPLOY_ENV" = "stg" ]; then mise run preflight-token-stg; else mise run preflight-token; fi
+        if [ "$DEPLOY_ENV" = "stg" ]; then mise run preflight-stg; else mise run preflight; fi
 
     # dry-run (PRs): creates nothing, plans against current state. plan: also ensures the empty state bucket.
     # apply: plans, then applies that same saved plan; refuses a plan that deletes or replaces anything.

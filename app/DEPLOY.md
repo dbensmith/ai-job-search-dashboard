@@ -2,14 +2,14 @@
 
 Design: [Secrets Management](docs/design/secrets-management.md) (environment variables or 1Password) and [Dashboard data pipeline](docs/design/data-pipeline.md).
 
-Everything runs in GitHub Actions (`.github/workflows/deploy-dashboard.yml`); you press nothing after setup. **Deploys are off until the repository variable `DASHBOARD_DEPLOY` is `true`.** Without it (a public fork, or a repo with no Cloudflare account yet) the workflow only validates: `tofu fmt`/`validate`, the node tests, and a build of the site from the sample data. It reads no secret.
+Everything runs in GitHub Actions (`.github/workflows/deploy-dashboard.yml`); you press nothing after setup. **Deploys are off until the repository variable `DASHBOARD_DEPLOY` is `true`.** Without it (a public fork, or a repo with no Cloudflare account yet) the workflow only validates: `tofu fmt`/`validate` and the node tests. It reads no secret. Triggers are narrowed to `app/`, `.mise-version`, `.github/workflows/deploy-dashboard.yml` and `.github/actions/dashboard/`; draft PRs are skipped, and a push to `master` runs only when `DEPLOY_AUTO_APPLY` is `true`.
 
 | When | What runs | Changes anything? |
 | --- | --- | --- |
-| `DASHBOARD_DEPLOY` not `true`, or no deploy settings at all | tests, `tofu fmt`/`validate`, a site build from sample data; the job summary says how to turn deploys on | No, and the check stays green |
-| Pull request (same repo, deploys on) | the same, a site build from the real data, preflight, **`tofu plan`** posted as a PR comment for every commit that changes `app/`, `tools/build_report.py`, `tracker/` or the workflow | No. Creates nothing, not even the state bucket |
+| `DASHBOARD_DEPLOY` not `true`, or no deploy settings at all | tests, `tofu fmt`/`validate`; the job summary says how to turn deploys on | No, and the check stays green |
+| Pull request (non-draft: `opened`, `synchronize`, `reopened`, `ready_for_review`; same repo, deploys on) | the same, preflight, **`tofu plan`** posted as a PR comment for every commit that changes `app/`, `.mise-version`, `.github/workflows/deploy-dashboard.yml` or `.github/actions/dashboard/` (drafts are skipped) | No. Creates nothing, not even the state bucket |
 | Fork or Dependabot PR | tests, `tofu fmt`/`validate` only (GitHub withholds secrets from them) | No |
-| Push to `master` (deploys on) | the same, then **apply** if the repository variable `DEPLOY_AUTO_APPLY` is `true`; otherwise plan only | Only with auto-apply on |
+| Push to `master` (deploys on) | skipped entirely unless the repository variable `DEPLOY_AUTO_APPLY` is `true`; when it is `true`, the same checks then **apply** | Only with auto-apply on; skipped when off |
 | Manual run (Actions, *Dashboard*) | mode `plan` or `apply` (plans, then applies that plan); `env` `prd` (default) or `stg`; `spikes` (stg only) also runs the S1/S2/S4 verification spikes afterwards | Only in `apply` (plus synthetic spike events on stg when `spikes` is on) |
 
 Safeguards: apply refuses any plan that deletes or replaces a resource, the deployed page and `/api/health` are probed afterwards and the run fails unless Access blocks anonymous requests to both, and the hostname and emails are replaced in the PR comment and summary. GitHub Free private repositories have no required-reviewer gate for environments, so the approval step is: read the PR comment, merge, and keep `DEPLOY_AUTO_APPLY` off until you trust it.
@@ -30,7 +30,7 @@ Only if the preflight says so: enable **R2** (Dashboard, R2 Object Storage, free
 
 The public fork never sees real records. Keep them in a private repository created from this one (SETUP.md) and sync this fork into it: the private repository then carries `app/`, `.github/actions/dashboard` and `.github/workflows/deploy-dashboard.yml` unchanged, and needs no workflow or code of its own. Run every step in this file from the private clone, so `mise run setup` writes its settings (repository variables and secrets) to the private repository and never to a public one.
 
-In a private repository `deploy-dashboard.yml` passes `data-dir: .`, so the action reads `tracker/events.csv` and `documents/applications/` from that checkout (the root `job_search_tracker.csv` that upstream's report reads is derived from the log). In a public repository it passes nothing and builds the demo from `tracker/examples/events.csv`. The action also refuses a `data-dir` in a public repository, so a mistake cannot publish a record in a run log.
+The Worker serves `app/web` backed by D1/R2 rather than `site/`, so `deploy-dashboard.yml` no longer runs `tools/build_report.py` or passes `data-dir`. `pages.yml` builds the public static demo (`site/`) from `tracker/examples/events.csv` for GitHub Pages. The composite action retains the deprecated `data-dir` input for caller compatibility and still refuses a non-empty `data-dir` in a public repository, so a mistake cannot publish a record in a run log.
 
 ## Local development (mise)
 
@@ -49,9 +49,9 @@ The tasks that talk to Cloudflare read the settings from `app/.env` (or the envi
 | --- | --- | --- | --- |
 | `mise run check` (`fmt`, `validate`, `test`) | tofu fmt/validate, unit tests | nothing; first `install`/`validate` download packages once | No |
 | `mise run bundle` | Build the Worker bundle | nothing | Writes `dist/` |
-| `mise run site` | Build the static site | Python | Writes `site/` |
+| `mise run site` | None (public demo built by pages.yml) | Python | Writes `site/` |
 | `mise run settings` | | nothing | No: shows the source and which names are set |
-| `mise run preflight` (both steps in one process; `preflight-names`/`preflight-token` remain for CI) | Preflight | the three settings; the token step calls Cloudflare | No, read-only |
+| `mise run preflight` / `preflight-stg` (both steps in one process, as CI runs them; `preflight-names`/`preflight-token` and `-stg` variants remain for standalone checks) | Preflight | the three settings; the token step calls Cloudflare | No, read-only |
 | `mise run plan` | PR dry run | the three settings, Cloudflare reachable | No: nothing created, not even the state bucket |
 | `mise run plan-save` | manual `plan` | same | Creates only the empty state bucket, saves the plan |
 | `mise run apply --confirm-apply` | manual `apply` / auto-apply | same | **Yes.** Refuses without the flag. Plan, then apply (one Node process via `app/scripts/apply.mjs`, so 1Password settings resolve once) |
@@ -151,7 +151,7 @@ You may narrow the token to your one account and the one zone on the same screen
 | D1 records database, R2 files bucket, Access service token | OpenTofu (`infra/main.tf`, provider pinned) |
 | R2 backups bucket (`job-search-backups-<env>`), its 30-day lifecycle, the daily D1 backup Workflow (`job-search-d1-backup-<env>`), and the Worker cron trigger (`0 4 * * *`) that starts it | OpenTofu (`infra/main.tf`, every environment by default; `enable_backups` overrides) |
 | Zero Trust team (if none), Access policies and application, the Worker with `app/web` assets, its custom domain | OpenTofu (`infra/main.tf`, provider pinned) |
-| `site/` (the public demo and PR preview) | `python tools/build_report.py` |
+| `site/` (the public demo) | `python tools/build_report.py` (`.github/workflows/pages.yml`, separate from the Worker deploy) |
 
 ## Free plan notes
 
