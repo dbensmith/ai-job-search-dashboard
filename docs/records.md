@@ -212,7 +212,7 @@ curl -sS -H "CF-Access-Client-Id: $CF_ACCESS_CLIENT_ID" -H "CF-Access-Client-Sec
   "$RECORDS_URL/api/health"
 ```
 
-Expect `{"ok":true,"schema_version":1,...}`. Anonymous requests to both `/` and `/api/health` must be blocked by Access.
+Expect `{"ok":true,"schema_version":2,...}`. Anonymous requests to both `/` and `/api/health` must be blocked by Access.
 
 ### 5. Run the spikes
 
