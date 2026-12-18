@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { createHash } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
 import { checkEnv, compatibilityDate, run, DeployError, STATE_BUCKET, envProblems, secretsMode, preflightNames, preflightToken, preflight, planDestroys, redact, secretExtras, makeApi, parseArgs, planPath, planAndApply, stgHostname, hostFor, recordsItemFor, recordsVaultFor, getVaultSnapshot, storeRecordsCredentials, RECORDS_ITEM, defaultExec, migrateD1, runSpikes, fetchWithTransientRetry } from "../deploy/deploy.mjs";
 import { buildAuthHeaders, runSpikeS1, runSpikeS2, parseArgs as parseSpikeArgs, SpikeError } from "../scripts/spike_verify.mjs";
 import { runApply, parseApplyArgs } from "../scripts/apply.mjs";
@@ -989,17 +990,36 @@ test("mise.toml: preflight is one --preflight process; the separate steps stay",
 
 // --- post-apply D1 migrations, transient smoke retries, stg spikes ---
 
-test("migrateD1: applies sorted .sql files remotely, captured and redacted; no-op when none/missing", async () => {
+/** A fake wrangler exec backed by the schema_migrations ledger, for the migrateD1 tests. */
+function ledgerExec(calls, { applied = [], failOn = null } = {}) {
+  const names = new Set(applied);
+  const exec = (cmd, args, opts = {}) => {
+    calls.push({ cmd, args: [...args], opts });
+    const sql = args.includes("--command") ? args[args.indexOf("--command") + 1] : "";
+    if (sql.startsWith("SELECT name")) {
+      return JSON.stringify([{ results: [...names].map((name) => ({ name })), success: true }]);
+    }
+    const insert = sql.match(/^INSERT OR REPLACE INTO schema_migrations \(name, applied_at\) VALUES \('([^']+)'/);
+    if (insert) names.add(insert[1]);
+    if (failOn && args.includes(`migrations/${failOn}`)) throw new Error("wrangler d1 execute failed");
+    return "";
+  };
+  return { exec, names };
+}
+
+const fileCalls = (calls) => calls.map((c) => c.args).filter((args) => args.includes("--file"));
+const fileCall = (file) => ["wrangler", "d1", "execute", "job-search-data-stg", "--remote", "--yes", "--file", `migrations/${file}`];
+
+test("migrateD1: applies sorted .sql files remotely through the ledger, captured and redacted; no-op when none/missing", async () => {
   const calls = []; const logs = [];
-  const noise = `${HOST} ${EMAIL} acct`;
-  const exec = (cmd, args, opts = {}) => { calls.push({ cmd, args: [...args], opts }); return { stdout: `ran ${noise}`, stderr: `warn ${noise}`, status: 0 }; };
+  const { exec, names } = ledgerExec(calls);
   const r = await migrateD1({ env, envName: "stg", exec, fetchFn: fetcher(), log: (m) => logs.push(String(m)),
     migrationsDir: "/fake/migrations", listDir: () => ["0002_second.sql", "notes.txt", "0001_initial.sql"] });
   assert.deepEqual(r.files, ["0001_initial.sql", "0002_second.sql"]);
-  assert.deepEqual(calls.map((c) => c.args), [
-    ["wrangler", "d1", "execute", "job-search-data-stg", "--remote", "--yes", "--file", "migrations/0001_initial.sql"],
-    ["wrangler", "d1", "execute", "job-search-data-stg", "--remote", "--yes", "--file", "migrations/0002_second.sql"],
-  ]);
+  assert.deepEqual(r.applied, ["0001_initial.sql", "0002_second.sql"]);
+  assert.deepEqual(fileCalls(calls), [fileCall("0001_initial.sql"), fileCall("0002_second.sql")]);
+  assert.deepEqual([...names], ["0001_initial.sql", "0002_second.sql"], "each file is recorded after it runs");
+  assert.ok(calls[0].args.at(-1).startsWith("CREATE TABLE IF NOT EXISTS schema_migrations"), "the ledger is created first");
   for (const c of calls) {
     assert.equal(c.cmd, "npx");
     assert.equal(c.opts.env.CLOUDFLARE_ACCOUNT_ID, "acct");
@@ -1016,7 +1036,8 @@ test("migrateD1: applies sorted .sql files remotely, captured and redacted; no-o
   const ctx = { ...checkEnv(env, "prd"), account: "acct" };
   await migrateD1({ env, envName: "prd", exec: (cmd, args, opts) => { ctxCalls.push([cmd, ...args].join(" ")); return ""; },
     fetchFn: async () => { throw new Error("must not be called"); }, log: () => {}, context: ctx, listDir: () => ["0001_initial.sql"] });
-  assert.deepEqual(ctxCalls, ["npx wrangler d1 execute job-search-data-prd --remote --yes --file migrations/0001_initial.sql"]);
+  assert.ok(ctxCalls.includes("npx wrangler d1 execute job-search-data-prd --remote --yes --file migrations/0001_initial.sql"));
+  assert.ok(ctxCalls[0].includes("CREATE TABLE IF NOT EXISTS schema_migrations"), "the ledger is created before any file runs");
 
   for (const listDir of [() => [], () => { throw new Error("ENOENT"); }]) {
     const noopLogs = []; let ran = 0;
@@ -1025,6 +1046,77 @@ test("migrateD1: applies sorted .sql files remotely, captured and redacted; no-o
     assert.equal(ran, 0);
     assert.match(noopLogs.join("\n"), /no D1 migrations/);
   }
+});
+
+test("migrateD1: a second run skips recorded files but always re-runs 0001 (the bootstrap)", async () => {
+  const calls = [];
+  const { exec } = ledgerExec(calls, { applied: ["0001_initial.sql", "0002_second.sql"] });
+  const r = await migrateD1({ env, envName: "stg", exec, fetchFn: fetcher(), log: () => {},
+    migrationsDir: "/fake/migrations", listDir: () => ["0001_initial.sql", "0002_second.sql"] });
+  assert.deepEqual(r.applied, ["0001_initial.sql"], "0001 is always safe to re-run; 0002 is skipped");
+  assert.deepEqual(fileCalls(calls), [fileCall("0001_initial.sql")]);
+});
+
+test("migrateD1: a failed file is not recorded, so the next run retries it", async () => {
+  const calls = [];
+  const { exec, names } = ledgerExec(calls, { failOn: "0002_second.sql" });
+  await assert.rejects(
+    migrateD1({ env, envName: "stg", exec, fetchFn: fetcher(), log: () => {},
+      migrationsDir: "/fake/migrations", listDir: () => ["0001_initial.sql", "0002_second.sql"] }),
+    /wrangler d1 execute failed/,
+  );
+  assert.deepEqual([...names], ["0001_initial.sql"], "the failed file stays pending");
+  assert.ok(!calls.some((c) => c.args.some((a) => a.includes("'0002_second.sql',"))), "no ledger row for the failure");
+});
+
+test("migrateD1 upgrades a database created before recorded_at, once, preserving rows and the seq high-water mark", async () => {
+  const db = new DatabaseSync(":memory:");
+  // 0001 is frozen: it is exactly the schema a database created before this change has.
+  db.exec(readFileSync(new URL("../migrations/0001_initial.sql", import.meta.url), "utf8"));
+  db.exec(`
+    INSERT INTO events (date, id, type, company, role, created_at) VALUES
+      ('2026-01-05', 'acme_sa', 'found', 'Acme', 'Security Architect', '2026-01-05T10:00:00Z'),
+      ('2026-01-04', 'acme_sa', 'validated', '', '', '2026-01-06T10:00:00Z'),
+      ('2025-12-30', 'beta_analyst', 'found', 'Beta', 'Analyst', '2025-12-30T09:00:00Z');
+    DELETE FROM events WHERE seq = 3;
+  `);
+  const before = db.prepare("SELECT seq, date, id, type, company, role FROM events ORDER BY seq").all();
+  const highWater = db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'events'").get().seq;
+  assert.equal(highWater, 3, "the deleted row leaves a gap");
+
+  const calls = [];
+  const exec = (cmd, args) => {
+    calls.push(args.join(" "));
+    const sql = args.includes("--command") ? args[args.indexOf("--command") + 1] : null;
+    if (sql !== null) {
+      if (/^\s*select/i.test(sql)) return JSON.stringify([{ results: db.prepare(sql).all(), success: true }]);
+      db.exec(sql);
+      return "";
+    }
+    db.exec(readFileSync(new URL(`../${args[args.indexOf("--file") + 1]}`, import.meta.url), "utf8"));
+    return "";
+  };
+  const ctx = { ...checkEnv(env, "prd"), account: "acct" };
+  const opts = { env, exec, log: () => {}, context: ctx, migrationsDir: "migrations",
+    listDir: () => readdirSync(new URL("../migrations/", import.meta.url)), now: () => "2026-12-18T00:00:00Z" };
+
+  const first = await migrateD1(opts);
+  assert.deepEqual(first.applied, ["0001_initial.sql", "0002_recorded_at.sql"]);
+  assert.deepEqual(
+    db.prepare("SELECT seq, date, id, type, company, role, recorded_at FROM events ORDER BY seq").all().map((r) => ({ ...r })),
+    before.map((r) => ({ ...r, recorded_at: "" })),
+    "rows and seq values are untouched, and recorded_at is empty (legacy)",
+  );
+  assert.equal(db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get().value, "2");
+  assert.deepEqual(db.prepare("SELECT name FROM schema_migrations ORDER BY name").all().map((r) => r.name),
+    ["0001_initial.sql", "0002_recorded_at.sql"]);
+  db.exec(`INSERT INTO events (date, id, type, created_at) VALUES ('2026-01-07', 'acme_sa', 'drafted', '2026-01-07T10:00:00Z');`);
+  assert.equal(db.prepare("SELECT MAX(seq) AS seq FROM events").get().seq, highWater + 1, "AUTOINCREMENT high-water mark survives");
+
+  const second = await migrateD1(opts);
+  assert.deepEqual(second.applied, ["0001_initial.sql"], "0002 runs once; 0001 re-runs as the bootstrap");
+  assert.equal(calls.filter((line) => line.includes("migrations/0002_recorded_at.sql")).length, 1);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM events").get().n, 3);
 });
 
 test("run({apply:true}): D1 migrations run automatically after tofu apply and before the smoke test", async () => {

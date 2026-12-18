@@ -84,6 +84,7 @@ export function renderRoleEventsHtml(events) {
       const retractClass = trim(event?.type) === "retract" ? " class='retracted'" : "";
       return (
         `<tr${retractClass}><td class="num">${esc(event?.seq ?? "")}</td><td>${esc(event?.date || "")}</td>` +
+        `<td>${esc(event?.recorded_at || "")}</td>` +
         `<td>${esc(event?.type || "")}</td><td>${esc(event?.field || "")}</td><td>${esc(event?.value || "")}</td>` +
         `<td>${esc(event?.note || "")}</td><td>${esc(event?.artifact || "")}</td><td>${esc(event?.commit || "")}</td>` +
         `<td>${esc(event?.writer || "")}</td></tr>`
@@ -92,7 +93,7 @@ export function renderRoleEventsHtml(events) {
     .join("");
   return (
     `<div class="table-wrap"><table class="data"><thead><tr>` +
-    `<th scope="col">Seq</th><th scope="col">Date</th><th scope="col">Type</th><th scope="col">Field</th>` +
+    `<th scope="col">Seq</th><th scope="col">Occurred</th><th scope="col">Recorded</th><th scope="col">Type</th><th scope="col">Field</th>` +
     `<th scope="col">Value</th><th scope="col">Note</th><th scope="col">Artifact</th><th scope="col">Commit</th><th scope="col">Writer</th>` +
     `</tr></thead><tbody>${rows}</tbody></table></div>`
   );

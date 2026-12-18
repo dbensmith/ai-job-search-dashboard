@@ -4,9 +4,8 @@ import { readFileSync } from "node:fs";
 import { backupObjectKey, isBackupStale, readBackupStatus, runD1Backup } from "../src/backup.mjs";
 import { createWorker } from "../src/worker.mjs";
 import { createAccessVerifier } from "../src/auth.mjs";
-import { FakeD1, FakeR2, createTestAuth } from "./helpers/fakes.mjs";
+import { applyMigrations, FakeD1, FakeR2, createTestAuth } from "./helpers/fakes.mjs";
 
-const MIGRATION = readFileSync(new URL("../migrations/0001_initial.sql", import.meta.url), "utf8");
 const BASE = "https://dashboard.example.com";
 const SQL = "-- job-search dump\nCREATE TABLE t (id INTEGER);\nINSERT INTO t VALUES (1);\n";
 const FIXED_NOW = new Date("2026-12-09T04:05:00.000Z");
@@ -33,7 +32,7 @@ function fakeStep() {
 function backupEnv() {
   return {
     BACKUPS: new FakeR2(),
-    DB: new FakeD1().exec(MIGRATION),
+    DB: applyMigrations(),
     CF_ACCOUNT_ID: "acct",
     CF_D1_DATABASE_ID: "db-id",
     CF_D1_EXPORT_TOKEN: "export-token-value",
@@ -257,7 +256,7 @@ test("runD1Backup names missing bindings without echoing the token", async () =>
 });
 
 test("readBackupStatus: no row -> null, stale, null age", async () => {
-  const db = new FakeD1().exec(MIGRATION);
+  const db = applyMigrations();
   assert.deepEqual(await readBackupStatus(db, FIXED_NOW), { last_backup: null, stale: true, age_hours: null });
 });
 
@@ -269,7 +268,7 @@ async function setup() {
     CF_ACCESS_TEAM_DOMAIN: auth.teamDomain,
     CF_ACCESS_AUD: auth.aud,
     CF_ACCESS_SERVICE_TOKEN_CLIENT_ID: auth.serviceClientId,
-    DB: new FakeD1().exec(MIGRATION),
+    DB: applyMigrations(),
     FILES: new FakeR2(),
   };
   const worker = createWorker({ verifier: createAccessVerifier({ fetchFn: auth.fetchFn }) });

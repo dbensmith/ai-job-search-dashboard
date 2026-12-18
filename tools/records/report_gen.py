@@ -60,7 +60,7 @@ def _roles_for(root: Path, client: Optional[RecordsClient]) -> list:
             return [{k: v for k, v in role.items() if k != "head_seq"} for role in roles]
         _, rows = client.iter_all_events()
         normalized = [tracker._api_row_to_event(r) for r in rows if isinstance(r, dict)]
-        folded, errs = tracker.fold(tracker.sort_events_chronological(normalized))
+        folded, errs = tracker.fold(normalized)
         if errs:
             raise ValueError("invalid events log\n" + "\n".join(errs))
         return folded

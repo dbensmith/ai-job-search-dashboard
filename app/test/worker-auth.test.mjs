@@ -3,12 +3,10 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createWorker } from "../src/worker.mjs";
 import { createAccessVerifier } from "../src/auth.mjs";
-import { FakeD1, FakeR2, createTestAuth } from "./helpers/fakes.mjs";
-
-const MIGRATION = readFileSync(new URL("../migrations/0001_initial.sql", import.meta.url), "utf8");
+import { FakeD1, FakeR2, createTestAuth, applyMigrations } from "./helpers/fakes.mjs";
 
 function migrate() {
-  return new FakeD1().exec(MIGRATION);
+  return applyMigrations();
 }
 
 async function setup() {
@@ -70,7 +68,7 @@ test("a browser session can read /api/health", async () => {
   const token = await auth.signJwt({ email: "reader@example.com", sub: "user-1" });
   const res = await worker.fetch(health(token), env);
   assert.equal(res.status, 200);
-  assert.deepEqual(await res.json(), { ok: true, schema_version: 1, auth: { kind: "browser" } });
+  assert.deepEqual(await res.json(), { ok: true, schema_version: 2, auth: { kind: "browser" } });
 });
 
 test("a browser session cannot write", async () => {
@@ -92,7 +90,7 @@ test("the configured service token reads and is allowed past the write check", a
 
   const read = await worker.fetch(health(token), env);
   assert.equal(read.status, 200);
-  assert.deepEqual(await read.json(), { ok: true, schema_version: 1, auth: { kind: "service_token" } });
+  assert.deepEqual(await read.json(), { ok: true, schema_version: 2, auth: { kind: "service_token" } });
 
   // A write from the service token passes authentication, then hits 405 on health.
   const badMethod = await worker.fetch(health(token, "POST"), env);
@@ -138,18 +136,33 @@ test("non-API requests are delegated to the ASSETS binding", async () => {
   assert.equal(missing.status, 404);
 });
 
-test("0001_initial.sql creates the expected tables, indexes and seed rows", async () => {
+test("the migrations create the expected tables, indexes and seed rows", async () => {
   const db = migrate();
   const tables = (await db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all()).results.map((row) => row.name);
   for (const table of ["meta", "batch_guard", "events", "jobs", "roles", "kv", "files"]) {
     assert.ok(tables.includes(table), `missing table ${table}`);
   }
   const indexes = (await db.prepare("SELECT name FROM sqlite_master WHERE type = 'index'").all()).results.map((row) => row.name);
-  for (const index of ["idx_events_date_seq", "idx_events_id_date_seq", "idx_jobs_status", "idx_roles_job_key", "idx_files_owner"]) {
+  for (const index of ["idx_events_date_seq", "idx_events_id_date_seq", "idx_events_recorded_seq", "idx_jobs_status", "idx_roles_job_key", "idx_files_owner"]) {
     assert.ok(indexes.includes(index), `missing index ${index}`);
   }
-  assert.equal((await db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").first()).value, "1");
+  assert.equal((await db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").first()).value, "2");
   assert.equal((await db.prepare("SELECT ok FROM batch_guard WHERE id = 1").first()).ok, 1);
+});
+
+test("0002_recorded_at.sql upgrades a pre-existing events table without touching its rows", async () => {
+  const db = new FakeD1();
+  // 0001 is frozen: it is exactly the schema a database created before this change has.
+  db.exec(readFileSync(new URL("../migrations/0001_initial.sql", import.meta.url), "utf8"));
+  db.exec(`INSERT INTO events (date, id, type, created_at) VALUES ('2026-01-05', 'acme_sa', 'found', '2026-01-05T10:00:00Z');`);
+  db.exec(readFileSync(new URL("../migrations/0002_recorded_at.sql", import.meta.url), "utf8"));
+  const rows = (await db.prepare("SELECT seq, id, recorded_at FROM events").all()).results;
+  assert.deepEqual(rows.map((r) => [r.seq, r.id, r.recorded_at]), [[1, "acme_sa", ""]], "existing rows stay legacy");
+  assert.equal((await db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").first()).value, "2");
+  db.exec(`INSERT INTO events (date, id, type, created_at, recorded_at) VALUES ('2026-02-01', 'acme_sa', 'validated', '2026-02-01T10:00:00Z', '2026-02-01T10:00:00Z');`);
+  const next = await db.prepare("SELECT seq, recorded_at FROM events ORDER BY seq DESC LIMIT 1").first();
+  assert.equal(next.seq, 2, "AUTOINCREMENT continues");
+  assert.equal(next.recorded_at, "2026-02-01T10:00:00Z");
 });
 
 test("batch_guard rejects a bad write and batch() rolls the whole batch back", async () => {

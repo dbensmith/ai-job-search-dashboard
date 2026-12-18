@@ -1,19 +1,26 @@
 #!/usr/bin/env python3
 """Job search tracker: an append-only events log is the source of truth.
 
-`tracker/events.csv` (override with TRACKER_EVENTS or --events) holds one dated row per action. Roles, their
+`tracker/events.csv` (override with TRACKER_EVENTS or --events) holds one row per action. Roles, their
 status and history are *derived* by folding the log, and `job_search_tracker.csv` (the file the upstream
 commands read) is regenerated from it after every write. Fictional samples live in `tracker/examples/`.
 Nothing edits the log by hand: `add`, `event` and `set` validate the whole log before appending, and
 `validate` re-checks it (the unit tests run it). Git history is the backstop; rows are never rewritten.
 
-Columns: date,id,type,company,role,field,value,note,artifact,commit
+Columns: date,id,type,company,role,field,value,note,artifact,commit,recorded_at
+  date               when it happened (occurred), a calendar date. May be back-dated on append.
+  recorded_at        when the row was written (recorded), an ISO 8601 UTC stamp. The tools stamp it;
+                     never type it. Empty on legacy rows, which are read as recorded at their date.
   found              company+role required (first row for an id)
-  set                field+value: one of the editable role fields (latest wins)
+  set                field+value: one of the editable role fields (latest wins in occurred order)
   skipped            value = skip reason
   interview          value = stage (optional)
   validated          employer-page check (also stamps validated_on)
   artifact           repo path of the evidence (PDF, posting snapshot, record); commit = commit that holds it
+
+Ordering: the append order (recorded_at) is the append-only guarantee and never goes backwards.
+Replay is in occurred order (stable: same date keeps append order), so an event logged late for
+something that happened earlier lands where it belongs in the role's timeline.
 
 Lifecycle (status):
   found -> considering -> drafted -> applied -> interview -> offer -> hired
@@ -28,6 +35,7 @@ Usage:
   python3 tools/tracker.py event <id> <type> [--date D] [--value V] [--note N] [--artifact PATH] [--commit SHA]
   python3 tools/tracker.py set <id> field=value ...
   python3 tools/tracker.py list [--status S ...] [--open]
+  python3 tools/tracker.py history <id> [--by occurred|recorded]   # both times per event
   python3 tools/tracker.py export-json | export-csv | export-md     # derived views on stdout
   python3 tools/tracker.py sync-csv                                  # rewrite job_search_tracker.csv
 """
@@ -39,7 +47,7 @@ import json
 import os
 import re
 import sys
-from datetime import date
+from datetime import date, datetime, timezone
 from io import StringIO
 from pathlib import Path
 
@@ -57,6 +65,8 @@ SKIP_REASONS = tuple(_SCHEMA["skip_reasons"])
 EVENT_TYPES = tuple(_SCHEMA["event_types"])
 EVENT_STATUS = dict(_SCHEMA["event_status"])
 EVENT_COLUMNS = list(_SCHEMA["event_columns"])
+# A log written before recorded_at existed: read it, never rewrite its rows.
+LEGACY_EVENT_COLUMNS = [c for c in EVENT_COLUMNS if c != "recorded_at"]
 CATEGORIES = tuple(_SCHEMA["categories"])
 SENIORITY = tuple(_SCHEMA["seniority"])
 CHANNELS = tuple(_SCHEMA["channels"])
@@ -93,6 +103,29 @@ class TrackerValidationError(SystemExit):
 
 def today() -> str:
     return date.today().isoformat()
+
+
+def utcnow() -> str:
+    """The recorded-at stamp for a new row: ISO 8601 UTC with second precision."""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+RECORDED_AT_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z")
+
+
+def is_recorded_at(value) -> bool:
+    """True for an ISO 8601 UTC timestamp (the recorded_at format)."""
+    if not isinstance(value, str) or not RECORDED_AT_RE.fullmatch(value):
+        return False
+    return recorded_key(value) is not None
+
+
+def recorded_key(value: str):
+    """A recorded stamp as a comparable datetime, or None when unparseable."""
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
 
 
 def is_date(value) -> bool:
@@ -148,11 +181,11 @@ def _api_row_to_event(row: dict) -> dict:
 
 
 def sort_events_chronological(rows: list) -> list:
-    """Rows ordered by (date, seq); file rows without a seq keep their order.
+    """Rows in occurred order: by date, ties in append order (seq, else file position).
 
-    API reads come back ordered by (date, seq) already. Sorting before
-    validating folds a late backfill (an early date with a high seq) into its
-    chronological slot instead of reporting it as out of order.
+    API reads come back in this order already. Replay uses it so a late
+    backfill (an early date with a high seq) lands in its chronological slot
+    instead of at the end of the role's timeline.
     """
     indexed = list(enumerate(rows))
 
@@ -163,6 +196,68 @@ def sort_events_chronological(rows: list) -> list:
         return (str(row.get("date", "")), effective)
 
     return [row for _, row in sorted(indexed, key=key)]
+
+
+def in_append_order(rows: list) -> list:
+    """Rows in append order: by seq when every row has one, else as given.
+
+    File rows carry no seq and are already in file order; API rows carry seq and
+    are read in (date, seq) order, so sorting by seq recovers the append order.
+    """
+    rows = list(rows)
+    seqs = [row.get("seq") if isinstance(row, dict) else None for row in rows]
+    if rows and all(isinstance(s, int) and not isinstance(s, bool) for s in seqs):
+        return sorted(rows, key=lambda row: row["seq"])
+    return rows
+
+
+def recorded_at(row: dict) -> str:
+    """A row's recorded time: recorded_at, or its occurred date for a legacy row."""
+    value = str(row.get("recorded_at", "") or "").strip()
+    return value or str(row.get("date", "") or "").strip()
+
+
+def next_recorded_at(rows: list) -> str:
+    """The stamp for a new append: now in UTC, never earlier than an existing stamp."""
+    now = utcnow()
+    stamps = [str(r.get("recorded_at", "") or "").strip() for r in rows if isinstance(r, dict)]
+    stamps = [s for s in stamps if is_recorded_at(s)]
+    if not stamps:
+        return now
+    latest = max(stamps, key=recorded_key)
+    return now if recorded_key(now) >= recorded_key(latest) else latest
+
+
+def append_order_errors(rows: list) -> list:
+    """Errors in the log itself: bad stamps, recorded order going backwards, future dates.
+
+    Legacy rows (no recorded_at) are exempt from the recorded-order check: they
+    have no recorded time, and an existing log must keep validating. The
+    occurred date may be earlier than the row above it (that is a backfill),
+    but never later than today.
+    """
+    errs = []
+    last = None
+    for row in in_append_order(rows):
+        if not isinstance(row, dict):
+            continue
+        where = f"line {row.get('_line', row.get('seq', '?'))}"
+        rid = str(row.get("id", "")).strip()
+        stamp = str(row.get("recorded_at", "") or "").strip()
+        on = str(row.get("date", "") or "").strip()
+        if stamp:
+            key = recorded_key(stamp)
+            if not is_recorded_at(stamp):
+                errs.append(f"{where}: {rid}: recorded_at {stamp!r} must be an ISO 8601 UTC timestamp "
+                            f"(YYYY-MM-DDTHH:MM:SSZ)")
+            elif last is not None and key < last[0]:
+                errs.append(f"{where}: {rid}: recorded_at {stamp} is earlier than the previous append's "
+                            f"{last[1]} (recorded order must not go backwards)")
+            else:
+                last = (key, stamp)
+        if is_date(on) and on > today():
+            errs.append(f"{where}: {rid}: occurred date {on} is in the future (today is {today()})")
+    return errs
 
 
 def read_events(path: Path = DEFAULT_EVENTS) -> list:
@@ -178,12 +273,15 @@ def read_events(path: Path = DEFAULT_EVENTS) -> list:
         return []
     with open(path, encoding="utf-8-sig", newline="") as fh:
         rd = csv.DictReader(fh)
-        if rd.fieldnames != EVENT_COLUMNS:
-            raise SystemExit(f"error: {path}: header must be {','.join(EVENT_COLUMNS)}")
+        # A legacy log (no recorded_at column) reads with an empty stamp per row.
+        if rd.fieldnames not in (EVENT_COLUMNS, LEGACY_EVENT_COLUMNS):
+            raise SystemExit(f"error: {path}: header must be {','.join(EVENT_COLUMNS)} "
+                             f"(a legacy header without recorded_at is accepted)")
         rows = []
         for n, row in enumerate(rd, start=2):
             if None in row or None in row.values():
                 raise SystemExit(f"error: {path}:{n}: wrong number of fields")
+            row.setdefault("recorded_at", "")
             row["_line"] = n
             rows.append(row)
         return rows
@@ -212,10 +310,11 @@ def write_events(rows: list, path: Path = DEFAULT_EVENTS) -> None:
 def fold(rows: list) -> tuple:
     """Fold the event log into role dicts. Returns (roles, errors); roles are sorted by id.
 
-    Two passes: pass 1 validates every `retract` row (its note is the reason, its
-    value -- or note -- names the target seq) and collects the seqs it removes;
-    pass 2 folds the surviving rows in the given order, skipping retracted rows
-    and the retract rows themselves, so a retracted event never takes effect.
+    Retracts are resolved first, in the given (append) order: each `retract`
+    row names the seq it removes. The surviving rows are then replayed in
+    occurred order (stable by date, so a tie keeps append order), which is what
+    lets a back-dated event land in its place in the role's timeline. All
+    lifecycle checks run on that order.
     """
     rows = list(rows)
     roles: dict = {}
@@ -259,7 +358,15 @@ def fold(rows: list) -> tuple:
             errs.append(f"{where}: {rid}: seq {target} is already retracted")
             continue
         retracted.add(target)
-    for row, effective_seq in zip(rows, effective_seqs):
+    # The role's first event, for a clear "before found" error on a back-dated row.
+    found_on = {}
+    for row in rows:
+        if isinstance(row, dict) and str(row.get("type", "")).strip() == "found":
+            found_on.setdefault(str(row.get("id", "")).strip(), str(row.get("date", "")).strip())
+    # Occurred replay: stable by date, ties keep append order (the effective seq).
+    pairs = [(row, seq) for row, seq in zip(rows, effective_seqs)]
+    pairs.sort(key=lambda pair: (str(pair[0].get("date", "")), pair[1]))
+    for row, effective_seq in pairs:
         if effective_seq in retracted:
             continue
         where = f"line {row.get('_line', row.get('seq', '?'))}"
@@ -287,10 +394,9 @@ def fold(rows: list) -> tuple:
                               "status": "found", "found_on": on, "history": [{"date": on, "status": "found"}],
                               "actions": [], "events": []}
         elif r is None:
-            errs.append(f"{where}: {rid}: {typ} before found")
+            first = found_on.get(rid)
+            errs.append(f"{where}: {rid}: {typ} dated {on} is before found" + (f" ({first})" if first else ""))
             continue
-        if r["events"] and on < r["events"][-1]["date"]:
-            errs.append(f"{where}: {rid}: date {on} is earlier than the previous event for this role")
         ev = {k: row[k].strip() for k in ("type", "value", "note", "artifact", "commit")}
         ev["date"] = on
         r["events"].append(ev)
@@ -362,7 +468,10 @@ def validate_role(r: dict) -> list:
 
 
 def validate(rows: list) -> list:
-    roles, errs = fold(rows)
+    rows = list(rows)
+    errs = append_order_errors(rows)
+    roles, fold_errs = fold(rows)
+    errs += fold_errs
     for r in roles:
         errs += validate_role(r)
     return errs
@@ -448,6 +557,47 @@ def sync_csv(roles: list, path: Path = DEFAULT_CSV) -> None:
     write_text_atomic(path, legacy_csv(roles))
 
 
+def history_rows(rows: list, by: str = "occurred") -> list:
+    """Rows of one role ordered by occurred date (default) or by recorded time.
+
+    Ties keep append order, so `--by occurred` shows the role's timeline and
+    `--by recorded` shows the order it was actually written in.
+    """
+    indexed = list(enumerate(rows))
+
+    def key(item):
+        index, row = item
+        if by == "recorded":
+            return (recorded_at(row), index)
+        return (str(row.get("date", "")), index)
+
+    return [row for _, row in sorted(indexed, key=key)]
+
+
+def history_text(rows: list, rid: str, by: str = "occurred") -> str:
+    mine = [row for row in rows if str(row.get("id", "")).strip() == rid]
+    out = [f"{rid}: {len(mine)} events, by {by}",
+           f"{'seq':>4}  {'occurred':<10}  {'recorded':<20}  {'type':<18}  value / note"]
+    for row in history_rows(mine, by):
+        seq = row.get("seq", row.get("_line", ""))
+        recorded = str(row.get("recorded_at", "") or "").strip() or "-"
+        detail = str(row.get("value", "") or "").strip()
+        note = str(row.get("note", "") or "").strip()
+        if note:
+            detail = f"{detail} ({note})" if detail else note
+        out.append(f"{str(seq):>4}  {str(row.get('date', '')):<10}  {recorded:<20}  "
+                   f"{str(row.get('type', '')):<18}  {detail}")
+    if any(not str(row.get("recorded_at", "") or "").strip() for row in mine):
+        out += ["", "note: '-' is a legacy row without recorded_at; it is read as recorded at its occurred date."]
+    return "\n".join(out)
+
+
+def last_event_date(r: dict) -> str:
+    """The role's latest occurred date (its events are kept in occurred order)."""
+    events = r.get("events") or []
+    return events[-1]["date"] if events else r.get("found_on", "")
+
+
 def export_md(roles: list) -> str:
     order = ["interview", "offer", "applied", "drafted", "considering", "found"]
     out = ["# Role tracker status", "", "Generated by `python3 tools/tracker.py export-md`. Do not edit by hand.", "",
@@ -467,13 +617,15 @@ def export_md(roles: list) -> str:
 
 # ---------------------------------------------------------------- appending
 
-def _normalize_item(item: dict) -> dict:
+def _normalize_item(item: dict, *, stamp: str = "") -> dict:
     row = {}
     for column in EVENT_COLUMNS:
         value = item.get(column, "")
         row[column] = "" if value is None else str(value)
     if not row["id"] and item.get("rid") is not None:
         row["id"] = str(item["rid"])
+    if stamp:
+        row["recorded_at"] = stamp
     seq = item.get("seq")
     if isinstance(seq, int) and not isinstance(seq, bool):
         row["seq"] = seq
@@ -482,6 +634,10 @@ def _normalize_item(item: dict) -> dict:
 
 def append_events(path: Path, items: list, *, trigger_report: bool = True) -> list:
     """Validate then append items; returns the folded roles.
+
+    Every appended row is stamped with recorded_at (now in UTC, never earlier
+    than an existing stamp), and `date` stays the occurred date the caller gave,
+    which may be earlier than the rows above it.
 
     In default API mode (RECORDS_URL set and `path` is the default events
     path) the write goes through records.events_store, which re-reads the log,
@@ -500,9 +656,10 @@ def append_events(path: Path, items: list, *, trigger_report: bool = True) -> li
             raise TrackerValidationError("error: invalid events log\n" + "\n".join(errs))
         return roles
     rows = read_events(path)
+    stamp = next_recorded_at(rows)
     new_rows = []
     for item in items:
-        row = _normalize_item(item)
+        row = _normalize_item(item, stamp=stamp)
         row["_line"] = len(rows) + len(new_rows) + 2
         new_rows.append(row)
     merged = rows + new_rows
@@ -562,12 +719,19 @@ def main(argv=None) -> int:
     ls = sub.add_parser("list")
     ls.add_argument("--status", nargs="*")
     ls.add_argument("--open", action="store_true")
+    hi = sub.add_parser("history")
+    hi.add_argument("id")
+    hi.add_argument("--by", choices=["occurred", "recorded"], default="occurred")
     for name in ("export-json", "export-csv", "export-md", "sync-csv"):
         sub.add_parser(name)
     args = p.parse_args(argv)
 
     rows = read_events(args.events)
     roles, errs = fold(rows)
+    if args.cmd == "history":
+        rid = find_id(roles, args.id)
+        print(history_text(rows, rid, args.by))
+        return 0
     if args.cmd == "validate":
         errs = validate(rows)
         print("\n".join(errs) if errs else f"ok: {len(roles)} roles, {len(rows)} events")
@@ -579,7 +743,7 @@ def main(argv=None) -> int:
         for r in roles:
             if (args.open and not is_open(r)) or (args.status and r["status"] not in args.status):
                 continue
-            print(f"{r['status']:<12} {str(r.get('fit') or '-'):>3}  {r['company']} | {r['role']}  [{r['id']}]")
+            print(f"{r['status']:<12} {str(r.get('fit') or '-'):>3}  {r['company']} | {r['role']}  [{r['id']}]  last {last_event_date(r)}")
         return 0
     if args.cmd == "export-json":
         json.dump({"schema_version": SCHEMA_VERSION, "roles": roles}, sys.stdout, indent=2, ensure_ascii=False, sort_keys=True)

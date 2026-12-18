@@ -36,6 +36,16 @@ class Submit(unittest.TestCase):
         self.assertEqual((last["type"], last["artifact"], last["commit"]), ("applied", "documents/applications/a/cv.pdf", "abc1234"))
         self.assertIn("applied", self.csv.read_text(encoding="utf-8"))
 
+    def test_submit_stamps_recorded_at_on_every_appended_row(self):
+        ts.submit(self.log, self.csv, self.rid, "2026-11-03")
+        rows = t.read_events(self.log)
+        self.assertTrue(rows)
+        self.assertTrue(all(t.is_recorded_at(r["recorded_at"]) for r in rows), rows)
+        self.assertEqual([r["recorded_at"] for r in rows], sorted(r["recorded_at"] for r in rows))
+        applied = next(r for r in rows if r["type"] == "applied")
+        self.assertEqual(applied["date"], "2026-11-03", "the occurred date stays what the caller passed")
+        self.assertIn("T", applied["recorded_at"], "the recorded time is a timestamp, never the occurred date")
+
     def test_submit_twice_records_once(self):
         ts.submit(self.log, self.csv, self.rid, "2026-11-03")
         n = len(t.read_events(self.log))
