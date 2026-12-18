@@ -19,6 +19,11 @@ records, hostnames, account ids and secrets never belong in this repository.
 The Worker is the only writer. Access is the front door, and the Worker additionally accepts writes only from the
 configured Access service token.
 
+The events log keeps two times per row: `date` is when the event happened (occurred) and `recorded_at` is when
+the row was written (recorded, ISO 8601 UTC). The Worker stamps `recorded_at` when a client sends none.
+`/api/events` returns occurred order by default and `?order=recorded` for append order; rows written before the
+column existed keep an empty `recorded_at` and are read as recorded at their date.
+
 ## Resolved platform constraints
 
 | Constraint | Resolution | Confirmed |
