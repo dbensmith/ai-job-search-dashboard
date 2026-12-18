@@ -56,7 +56,7 @@ export function nextEventsCursor(events) {
   return cursor;
 }
 
-export function renderEventsHtml(events, { id = "", type = "", hasMore = false, roleIds = [] } = {}) {
+export function renderEventsHtml(events, { id = "", type = "", order = "occurred", hasMore = false, roleIds = [] } = {}) {
   const list = Array.isArray(events) ? events : [];
   const retracted = computeRetractedSeqs(list);
   const types = eventTypes(list);
@@ -69,6 +69,7 @@ export function renderEventsHtml(events, { id = "", type = "", hasMore = false, 
         : "";
       return (
         `<tr${rowClass}><td class="num">${esc(event?.seq ?? "")}</td><td>${esc(event?.date || "")}</td>` +
+        `<td>${esc(event?.recorded_at || "")}</td>` +
         `<td>${idCell}</td><td>${esc(event?.type || "")}</td><td>${esc(event?.field || "")}</td>` +
         `<td>${esc(event?.value || "")}</td><td>${esc(event?.note || "")}</td><td>${esc(event?.artifact || "")}</td>` +
         `<td>${esc(event?.commit || "")}</td><td>${esc(event?.writer || "")}</td></tr>`
@@ -82,16 +83,20 @@ export function renderEventsHtml(events, { id = "", type = "", hasMore = false, 
   const typeOptions = types
     .map((t) => `<option value="${esc(t)}"${t === trim(type) ? " selected" : ""}>${esc(t)}</option>`)
     .join("");
+  const orderOptions = [["occurred", "Occurred date"], ["recorded", "Recorded time"]]
+    .map(([value, label]) => `<option value="${value}"${value === order ? " selected" : ""}>${label}</option>`)
+    .join("");
   return [
     `<section aria-labelledby="h-events"><h2 id="h-events">Events</h2>`,
     `<div class="filters">`,
     `<label>Role<select id="events-role"><option value="">All roles</option>${roleOptions}</select></label>`,
     `<label>Role id<input id="events-role-text" type="search" placeholder="Role id" value="${esc(id)}"></label>`,
     `<label>Event type<select id="events-type"><option value="">All types</option>${typeOptions}</select></label>`,
+    `<label>Sort<select id="events-order">${orderOptions}</select></label>`,
     `</div>`,
     list.length
       ? `<div class="table-wrap"><table class="data"><thead><tr>` +
-        `<th scope="col">Seq</th><th scope="col">Date</th><th scope="col">Id</th><th scope="col">Type</th>` +
+        `<th scope="col">Seq</th><th scope="col">Occurred</th><th scope="col">Recorded</th><th scope="col">Id</th><th scope="col">Type</th>` +
         `<th scope="col">Field</th><th scope="col">Value</th><th scope="col">Note</th><th scope="col">Artifact</th>` +
         `<th scope="col">Commit</th><th scope="col">Writer</th></tr></thead><tbody>${rows}</tbody></table></div>`
       : `<p class="empty">No events match.</p>`,
@@ -111,8 +116,10 @@ export async function mountEvents(container, { api = createApi(), roleIds = [], 
   async function load({ append = false, sinceSeq = null } = {}) {
     const roleEl = container.querySelector?.("#events-role");
     const typeEl = container.querySelector?.("#events-type");
+    const orderEl = container.querySelector?.("#events-order");
     const id = trim(roleEl?.value || container.querySelector?.("#events-role-text")?.value || "");
-    const params = { limit: 200 };
+    const order = trim(orderEl?.value || "") || "occurred";
+    const params = { limit: 200, order };
     if (id) params.id = id;
     if (sinceSeq !== null && sinceSeq !== undefined) params.since_seq = sinceSeq;
     const data = await api.getEvents(params);
@@ -124,6 +131,7 @@ export async function mountEvents(container, { api = createApi(), roleIds = [], 
     container.innerHTML = renderEventsHtml(filterEvents(loaded, { type }), {
       id,
       type,
+      order,
       hasMore,
       roleIds,
     });
@@ -139,10 +147,12 @@ export async function mountEvents(container, { api = createApi(), roleIds = [], 
       listeners.push(() => el.removeEventListener?.(event, handler));
     };
     on("#events-role", "change", () => void load());
+    on("#events-order", "change", () => void load());
     on("#events-type", "change", () => {
       const type = trim(container.querySelector?.("#events-type")?.value || "");
       const role = trim(container.querySelector?.("#events-role-text")?.value || "");
-      container.innerHTML = renderEventsHtml(filterEvents(loaded, { type }), { id: role, type, hasMore, roleIds });
+      const order = trim(container.querySelector?.("#events-order")?.value || "") || "occurred";
+      container.innerHTML = renderEventsHtml(filterEvents(loaded, { type }), { id: role, type, order, hasMore, roleIds });
       wire();
     });
     on("#events-more", "click", () => void load({ append: true, sinceSeq: cursor }));
