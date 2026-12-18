@@ -150,7 +150,7 @@ usage = '''flag "--confirm-apply" help="Required. Without it nothing is changed.
 run = "node scripts/apply.mjs"
 
 [tasks.records-credentials]
-description = "After apply: store the records API consumer credentials (Access service token, hostname, dates) as the API Credential item ai-job-search-records in the 1Password vault OP_VAULT_APP (default ai-job-search, created if missing)"
+description = "After apply: store the records API consumer credentials (Access service token, hostname, dates) as the API Credential item ai-job-search-records-<env> in that environment's 1Password app vault (OP_VAULT_APP; stg: OP_VAULT_APP_STG; created if missing)"
 depends = ["install"]
 run = "node deploy/with-settings.mjs node deploy/deploy.mjs --records-credentials"
 
