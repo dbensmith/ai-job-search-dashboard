@@ -355,7 +355,9 @@ def _import_archive_events(client: RecordsClient, rows) -> tuple:
         normalized.append(item)
     if not normalized:
         return 0, 0
-    ordered = tracker.sort_events_chronological(normalized)
+    # Append order, never occurred order: a back-dated row is still appended
+    # where it was in the source log, and fold replays it by occurred date.
+    ordered = tracker.in_append_order(normalized)
     errs = tracker.validate(ordered)
     if errs:
         raise TransferError("archived events do not validate:\n" + "\n".join(errs))

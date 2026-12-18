@@ -1,8 +1,9 @@
 """Append events through the records API (and file fallback), rebuild roles, import logs (stdlib only).
 
 tracker.py owns every lifecycle rule; this module reads the whole log, merges
-the new rows in (date, seq) order, validates with tracker.validate, folds the
-touched role projections, and posts them with the head_seq optimistic guard.
+the new rows in append order (seq), stamps their recorded_at, validates with
+tracker.validate (which replays in occurred order), folds the touched role
+projections, and posts them with the head_seq optimistic guard.
 A 409 means another writer landed first: re-read and re-validate (which fails
 cleanly, without appending, when the concurrent write made ours invalid).
 """
@@ -26,13 +27,15 @@ ROOT = Path(__file__).resolve().parents[2]
 POST_CHUNK = 500
 
 
-def _normalize_row(item: dict, *, seq=None) -> dict:
+def _normalize_row(item: dict, *, seq=None, recorded_at=None) -> dict:
     row = {}
     for column in tracker.EVENT_COLUMNS:
         value = item.get(column, "")
         row[column] = "" if value is None else str(value)
     if not row["id"] and item.get("rid") is not None:
         row["id"] = str(item["rid"])
+    if recorded_at is not None:
+        row["recorded_at"] = recorded_at
     if seq is not None:
         row["seq"] = seq
     elif isinstance(item.get("seq"), int) and not isinstance(item.get("seq"), bool):
@@ -60,8 +63,11 @@ def append_events_api(items, client: RecordsClient, *, root=ROOT, max_retries=3,
     for attempt in range(1, attempts_max + 1):
         head_seq, existing_raw = client.iter_all_events()
         existing = [_normalize_row(row) for row in existing_raw if isinstance(row, dict)]
-        new_rows = [_normalize_row(item, seq=head_seq + index + 1) for index, item in enumerate(items)]
-        merged = tracker.sort_events_chronological(existing + new_rows)
+        stamp = tracker.next_recorded_at(existing)
+        new_rows = [_normalize_row(item, seq=head_seq + index + 1, recorded_at=stamp) for index, item in enumerate(items)]
+        # Append order (seq), not occurred order: recorded order is the append-only
+        # guarantee, and tracker.fold replays by occurred date itself.
+        merged = tracker.in_append_order(existing + new_rows)
         errs = tracker.validate(merged)
         if errs:
             raise RecordsError("invalid events:\n" + "\n".join(errs), status=400, error="invalid_event")
@@ -127,11 +133,10 @@ def rebuild_roles_api(client: RecordsClient) -> dict:
     """Fold the whole log and replace the /api/roles projections with the result."""
     head_seq, rows_raw = client.iter_all_events()
     rows = [_normalize_row(row) for row in rows_raw if isinstance(row, dict)]
-    ordered = tracker.sort_events_chronological(rows)
-    errs = tracker.validate(ordered)
+    errs = tracker.validate(rows)
     if errs:
         raise RecordsError("invalid events:\n" + "\n".join(errs), status=400, error="invalid_event")
-    roles, _ = tracker.fold(ordered)
+    roles, _ = tracker.fold(rows)
     response = client.rebuild_roles(roles, expect_head_seq=head_seq)
     return {
         "ok": True,
@@ -190,6 +195,7 @@ def import_events_csv(events_path: Path, client: Optional[RecordsClient], *, roo
     synthetic = []
     job_keys: dict = {}
     unmatched_roles = []
+    stamp = tracker.next_recorded_at(rows)
     for role in roles:
         rid = role["id"]
         if role.get("job_key"):
@@ -202,12 +208,16 @@ def import_events_csv(events_path: Path, client: Optional[RecordsClient], *, roo
             synthetic.append({
                 "date": latest, "id": rid, "type": "set", "company": "", "role": "",
                 "field": "job_key", "value": key, "note": "", "artifact": "", "commit": "",
+                "recorded_at": stamp,
                 "_line": len(rows) + len(synthetic) + 2,
             })
         else:
             unmatched_roles.append(rid)
 
-    merged = tracker.sort_events_chronological(list(rows) + synthetic)
+    # Keep the log's append order: the synthetic rows are appended last with a
+    # current recorded_at, so their earlier occurred date is a backfill, not a
+    # reordering of the log.
+    merged = list(rows) + synthetic
     errs = tracker.validate(merged)
     if errs:
         raise RecordsError("invalid events:\n" + "\n".join(errs), status=400, error="invalid_event")

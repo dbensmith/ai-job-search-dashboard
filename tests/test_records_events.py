@@ -162,7 +162,10 @@ class _Handler(BaseHTTPRequestHandler):
             for row in body.get("rows", []):
                 seq = head + len(seqs) + 1
                 stored = dict(row)
-                stored.update(seq=seq, writer="mock-writer", created_at="2026-11-01T00:00:00.000Z")
+                # Like the Worker: the server stamps recorded_at when the row has none.
+                stamped = (datetime(2026, 11, 1, tzinfo=timezone.utc) + timedelta(seconds=seq)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                stored.update(seq=seq, writer="mock-writer", created_at="2026-11-01T00:00:00.000Z",
+                              recorded_at=row.get("recorded_at") or stamped)
                 mock.events.append(stored)
                 seqs.append(seq)
             new_head = head + len(seqs)
@@ -441,6 +444,43 @@ class EventsApiTests(unittest.TestCase):
         applied_rows = [r for r in self.mock.events if r["type"] == "applied"]
         self.assertEqual(len(applied_rows), 1)
 
+    def test_append_stamps_recorded_at_and_replays_a_backdated_event(self):
+        self.seed_found()
+        self.assertTrue(t.is_recorded_at(self.mock.events[-1]["recorded_at"]))
+        append_events_api(
+            [
+                {"date": "2026-11-03", "id": RID, "type": "drafted"},
+                {"date": "2026-11-04", "id": RID, "type": "applied"},
+                {"date": "2026-11-02", "id": RID, "type": "decided_to_apply"},
+                {"date": "2026-11-02", "id": RID, "type": "response_received", "note": "reply arrived earlier"},
+            ],
+            self.client,
+            trigger_report=False,
+        )
+        stamps = [r["recorded_at"] for r in self.mock.events]
+        self.assertEqual(stamps, sorted(stamps), "recorded_at never goes backwards")
+        role = self.client.get_role(RID)
+        self.assertEqual(role["status"], "applied")
+        dates = [e["date"] for e in role["events"]]
+        self.assertEqual(dates, sorted(dates), "the role's events are kept in occurred order")
+
+    def test_backdated_status_event_that_breaks_the_timeline_is_rejected(self):
+        self.seed_found()
+        append_events_api(
+            [
+                {"date": "2026-11-02", "id": RID, "type": "drafted"},
+                {"date": "2026-11-03", "id": RID, "type": "applied"},
+            ],
+            self.client,
+            trigger_report=False,
+        )
+        head_before = self.mock.head_seq()
+        with self.assertRaises(RecordsError) as raised:
+            append_events_api([{"date": "2026-11-01", "id": RID, "type": "rejected"}], self.client, trigger_report=False)
+        self.assertEqual(raised.exception.status, 400)
+        self.assertIn("not allowed while", str(raised.exception))
+        self.assertEqual(self.mock.head_seq(), head_before)
+
     def test_a_single_409_is_retried_and_then_succeeds(self):
         self.seed_found()
         self.mock.fail_next_posts = 1
@@ -516,6 +556,14 @@ class ImportEventsTests(unittest.TestCase):
         role = self.client.get_role(RID)
         self.assertEqual(role["job_key"], "job-acme")
         self.assertEqual(self.mock.head_seq(), 7)
+
+    def test_import_keeps_append_order_and_stamps_synthetic_rows(self):
+        import_events_csv(self.log, self.client, root=self.root)
+        events = sorted(self.mock.events, key=lambda r: r["seq"])
+        synthetic = events[-1]
+        self.assertEqual((synthetic["type"], synthetic["field"]), ("set", "job_key"))
+        self.assertTrue(t.is_recorded_at(synthetic["recorded_at"]))
+        self.assertEqual([r["recorded_at"] for r in events], sorted(r["recorded_at"] for r in events))
 
     def test_dry_run_uploads_nothing(self):
         summary = import_events_csv(self.log, self.client, root=self.root, dry_run=True)
