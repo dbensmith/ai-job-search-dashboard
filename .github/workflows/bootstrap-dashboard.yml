@@ -89,6 +89,10 @@ jobs:
           cache: true
           persist_github_token: false
 
+      - name: Install 1Password CLI
+        if: inputs.source == '1password'
+        uses: 1Password/install-cli-action@1a3160d5e9de1ae0803eaa08a88746f5ae3daa50 # v4.1.0
+
       - name: Keep the vault name out of the log
         shell: bash
         env:

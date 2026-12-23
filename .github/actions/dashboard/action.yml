@@ -127,6 +127,10 @@ runs:
         cache: true
         persist_github_token: false
 
+    - name: Install 1Password CLI
+      if: inputs.op-vault != ''
+      uses: 1Password/install-cli-action@1a3160d5e9de1ae0803eaa08a88746f5ae3daa50 # v4.1.0
+
     - name: Prepare OpenTofu plugin cache
       if: inputs.checks == 'true' || inputs.cloud == 'true'
       shell: bash

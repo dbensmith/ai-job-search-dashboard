@@ -93,16 +93,6 @@
       "automerge": true
     },
     {
-      "description": "The 1Password CLI in app/mise.toml installs through aqua's http backend, which has no version list: read versions from 1Password's feed instead.",
-      "matchManagers": [
-        "mise"
-      ],
-      "matchDepNames": [
-        "aqua:1password/cli"
-      ],
-      "overrideDatasource": "custom.op-cli"
-    },
-    {
       "description": "OpenTofu providers resolve against the OpenTofu registry (registry.opentofu.org), the same one `tofu init` uses, not registry.terraform.io.",
       "matchDatasources": [
         "terraform-provider"
@@ -144,14 +134,5 @@
       "datasourceTemplate": "github-releases",
       "extractVersionTemplate": "^v(?<version>.+)$"
     }
-  ],
-  "customDatasources": {
-    "op-cli": {
-      "description": "1Password CLI releases (no GitHub releases to read): 1Password's own update feed returns the latest stable version.",
-      "defaultRegistryUrlTemplate": "https://app-updates.agilebits.com/check/1/0/CLI2/en/2.0.0/N",
-      "transformTemplates": [
-        "{\"releases\": [{\"version\": version}]}"
-      ]
-    }
-  }
+  ]
 }

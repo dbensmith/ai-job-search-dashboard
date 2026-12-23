@@ -13,8 +13,8 @@ _.file = [".env", ".env.local"]   # git-ignored; `mise run setup` writes OP_VAUL
 [tools]
 node = "26.13.1"
 opentofu = "1.13.9"        # same as CI; wrangler is pinned in package.json / package-lock.json
-# 1Password CLI for 1Password mode (OP_VAULT_BOOTSTRAP set): op run --env-file 1password.env. Installed only from mise.lock checksums.
-"aqua:1password/cli" = "2.42.0"
+# 1Password mode (OP_VAULT_BOOTSTRAP set) uses the OS-managed `op` CLI locally (WinGet/apt)
+# and 1Password/install-cli-action in CI, so mise never drops an `op` shim onto PATH.
 
 # --- offline: no credentials, no Cloudflare. `install` and the first `validate` download packages once. -------------
 

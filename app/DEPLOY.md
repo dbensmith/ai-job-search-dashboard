@@ -34,7 +34,7 @@ The Worker serves `app/web` backed by D1/R2 rather than `site/`, so `deploy-dash
 
 ## Local development (mise)
 
-CI runs the same `mise` tasks you can run on a dev box, in a container, or in an agent sandbox such as Claude Code, so they cannot drift. Tools are pinned in `app/mise.toml` (Node, OpenTofu, the 1Password CLI; checksums in `mise.lock`; wrangler is pinned by `package-lock.json`).
+CI runs the same `mise` tasks you can run on a dev box, in a container, or in an agent sandbox such as Claude Code, so they cannot drift. Tools are pinned in `app/mise.toml` (Node, OpenTofu; checksums in `mise.lock`; wrangler is pinned by `package-lock.json`). In 1Password mode, `op` comes from the OS package manager locally and `1Password/install-cli-action` in CI.
 
 ```
 # one time: install mise (https://mise.jdx.dev), then
