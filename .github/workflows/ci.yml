@@ -86,7 +86,13 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
+      # Scoped to the upstream-owned workflows recorded in actions.lock. This
+      # fork's own workflows pin actions by commit SHA (see renovate.json) and
+      # are not in the lockfile; tests/test_workflow_hardening.py scopes its
+      # coverage check the same way.
       - uses: github/gh-actions-lock@verify/v0.5.1
+        with:
+          args: --verify .github/workflows/ci.yml .github/workflows/pr-title.yml .github/workflows/release.yml .github/workflows/upstream-watch.yml
 
   python-tests:
     name: Python tool tests (Python ${{ matrix.python-version }})
