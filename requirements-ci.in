@@ -1,5 +1,5 @@
-# Direct Python packages CI installs. Edit this file, not requirements-ci.txt:
-# the .txt is compiled from it with hashes (command in its header) and Renovate
-# recompiles it on every update. openpyxl is installed by upstream's ci.yml
-# python-tests jobs, so it is not duplicated here.
+# Direct Python packages for the local session venv (scripts/session-venv.sh).
+# CI installs from upstream's pyproject.toml/uv.lock instead. Edit this file,
+# not requirements-ci.txt: the .txt is compiled from it with hashes (command
+# in its header) and Renovate recompiles it on every update.
 pyyaml==6.0.3

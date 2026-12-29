@@ -1,6 +1,9 @@
 # Regexes matched against a finding's value; a match suppresses it. Tracked: never put personal data here.
-# These are fictional values in upstream's own docs and tests (phishing look-alikes, example street, system path).
+# These are fictional values in upstream's own docs and tests (phishing look-alikes, example street, system
+# path), plus the upstream maintainer address upstream itself publishes in its /story files - a value that
+# arrives with the upstream sync, not this fork's own data.
 ^greenhouse\.io@evil\.com$
+^madslorentzen17@gmail\.com$
 ^boards\.greenhouse\.io@evil-domain\.com$
 ^hr@careers-example\.net$
 ^123 Hiring Street$

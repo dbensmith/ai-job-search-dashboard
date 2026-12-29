@@ -17,7 +17,9 @@ UPSTREAM_OWNED = (
     ".github/workflows/pr-title.yml",
     ".github/workflows/release.yml",
     ".github/workflows/upstream-watch.yml",
-    ".cz.toml",
+    ".github/workflows/actions.lock",
+    "pyproject.toml",
+    "uv.lock",
 )
 
 MISE_CONSUMERS = (

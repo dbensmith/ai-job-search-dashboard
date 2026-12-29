@@ -112,6 +112,9 @@ ALLOWED_PERMISSIONS = {
     # the script refuses any --out that does not end in .html.
     "Bash(python tools/html_report.py:*)",
     "Bash(python3 tools/html_report.py:*)",
+    # /story. Prints one JSON object of totals; reads, never writes.
+    "Bash(python tools/story_stats.py:*)",
+    "Bash(python3 tools/story_stats.py:*)",
     # The records CLI: talks to the configured records API (or is a no-op when
     # RECORDS_URL is unset). Reads and writes only the document trees it names.
     "Bash(python tools/records.py:*)",
